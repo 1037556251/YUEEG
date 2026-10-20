@@ -263,7 +263,7 @@ class SerialThread(QtCore.QThread):
     def run(self):
         self.running = True
         try:
-            self.serial_port = serial.Serial(self.com_port, baudrate=115200, timeout=1)
+            self.serial_port = serial.Serial(self.com_port, baudrate=921600, timeout=1)
             # 默认进入连续采样模式
             try:
                 self.serial_port.write(b'1')

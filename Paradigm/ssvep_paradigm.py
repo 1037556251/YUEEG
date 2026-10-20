@@ -46,6 +46,7 @@ FILTER_CUTOFF = 45  # 低通滤波截止频率
 NOTCH_FREQ = 50.0  # 陷波频率
 QUALITY_FACTOR = 30  # 品质因数（决定带宽）
 
+
 class SerialThread(QtCore.QThread):
     data_received = QtCore.pyqtSignal(str)
 
@@ -54,15 +55,15 @@ class SerialThread(QtCore.QThread):
         self.com_port = com_port
         self.serial_port = None
         self.running = False
-        self.data_buffer = [[] for _ in range(9)]  # 动态数据池
-        self.timestamps = []  # 时间戳记录
-        self.write_index = 0
-        self.max_data_length = 1_000_000  # 最大数据量限制
 
-        # 初始化滤波器参数
-        self.b_notch = [1] * 9  # 滤波器分子系数
-        self.a_notch = [1] * 9  # 滤波器分母系数
-        self.zi_notch = [np.zeros(2) for _ in range(9)]  # 滤波器状态
+        # 【修改点1】只处理 8 个通道的数据（原版写了9个，会越界报错）
+        self.data_buffer = [[] for _ in range(8)]
+        self.timestamps = []
+        self.write_index = 0
+        self.max_data_length = 1_000_000
+
+        # 滤波器参数初始化 (适配8通道)
+        self.zi_notch = [np.zeros(2) for _ in range(8)]
 
         # 设计50Hz陷波滤波器
         nyquist = 0.5 * SAMPLE_RATE
@@ -70,50 +71,61 @@ class SerialThread(QtCore.QThread):
         self.b_notch, self.a_notch = iirnotch(freq, QUALITY_FACTOR)
 
         # 为每个通道初始化滤波器状态
-        for i in range(9):
+        for i in range(8):
             self.zi_notch[i] = lfilter_zi(self.b_notch, self.a_notch)
-
+        self.last_print_time = 0
 
     def run(self):
         self.running = True
+        import struct  # 引入二进制解析库
         try:
-            self.serial_port = serial.Serial(self.com_port, baudrate=115200, timeout=1)
-            self.serial_port.write(b'1')  # 启动数据传输
+            # 波特率必须与下位机一致
+            self.serial_port = serial.Serial(self.com_port, baudrate=921600, timeout=1)
+            self.serial_port.write(b'1')  # 发送模式1启动指令给下位机
+            self.serial_port.reset_input_buffer()  # 清空启动时的冗余字符串
+
             while self.running:
-                if self.serial_port.in_waiting:
-                    try:
-                        raw_data = self.serial_port.readline().decode('utf-8', errors='ignore').strip()
-                        self.data_received.emit(raw_data)
-                        # 使用正则表达式验证数据格式
-                        if re.match(r'^Channel:(-?\d+\.?\d*,){8}-?\d+\.?\d*$', raw_data):
-                            values = list(map(float, raw_data.split('Channel:')[1].split(',')))
-                            self._update_buffer(values)
-                    except Exception as e:
-                        print(f"Error processing data: {e}")
+                if self.serial_port.in_waiting >= 35:  # 至少有一个完整包（35字节）才读取
+                    header = self.serial_port.read(2)
+                    if header == b'\xAA\x55':
+                        payload = self.serial_port.read(33)
+                        if len(payload) == 33 and payload[-1] == 0x5A:
+                            # 【修改点2】解析 8 个 float 类型的通道数据 (小端序)
+                            ch_data = struct.unpack('<8f', payload[:-1])
+                            self._update_buffer(ch_data)
+                            self.data_received.emit("Data OK")
+
+                            current_time = time.time()
+                            if current_time - self.last_print_time >= 5.0:
+                                print(f"【5秒1次】数据包: {ch_data}")
+                                self.last_print_time = current_time
+                    else:
+                        # 如果没对上包头，往后挪一个字节继续找，防止数据错位
+                        self.serial_port.seek(self.serial_port.tell() - 1)
+        except Exception as e:
+            print(f"串口接收出错: {e}")
         finally:
             if self.serial_port and self.serial_port.is_open:
                 self.serial_port.close()
 
     def _update_buffer(self, values):
-        # 应用50Hz陷波滤波
+        # 适配 8 通道滤波
         filtered_values = []
-        for i in range(9):
-            # 使用lfilter进行实时滤波处理
+        for i in range(8):
+            # 使用 lfilter 进行实时 50Hz 陷波
             filtered_value, self.zi_notch[i] = lfilter(
-                self.b_notch,
-                self.a_notch,
-                [values[i]],
-                zi=self.zi_notch[i]
+                self.b_notch, self.a_notch, [values[i]], zi=self.zi_notch[i]
             )
             filtered_values.append(filtered_value[0])
 
-        # 将滤波后的数据存入缓冲区（替代原始数据）
+        # 限制最大缓存长度，防止内存溢出
         while len(self.timestamps) >= self.max_data_length:
             for ch in self.data_buffer:
                 ch.pop(0)
             self.timestamps.pop(0)
 
-        for i in range(9):
+        # 将滤波后的数据存入缓冲区
+        for i in range(8):
             self.data_buffer[i].append(filtered_values[i])
         self.timestamps.append(self.write_index)
         self.write_index += 1
@@ -128,24 +140,28 @@ class SerialThread(QtCore.QThread):
     def get_fft_data(self):
         return self.get_plot_data(FFT_LENGTH)
 
+    # 【修改点3】防止没有数据时算法崩溃
     def get_last_data(self, num):
-        """获取最新的num个点数据，返回形状为(9, num)的ndarray"""
+        """获取最新的num个点数据，返回形状为(8, num)的ndarray"""
         data = []
         for ch in self.data_buffer:
             if len(ch) >= num:
                 data.append(np.array(ch[-num:]))
             else:
-                padding = np.full(num - len(ch), np.nan)
-                data.append(np.concatenate([padding, ch]))
+                # 如果数据不够，用 0 填充，防止 NaN 导致算法报错
+                padding = np.zeros(num - len(ch))
+                data.append(np.concatenate([padding, np.array(ch)]))
         return np.array(data)
+
+    # 【修改点4】原代码缺少这个函数，会导致咬牙检测崩溃，这里补充上
+    def get_latest_data(self, num):
+        return self.get_last_data(num)
 
     def stop(self):
         self.running = False
         self.wait(2000)
 
-# Example usage:
-# self.serial_thread = SerialThread(com_port)
-# self.serial_thread.start()
+
 
 class SSVEPApp(QWidget):
     def __init__(self):
@@ -248,13 +264,19 @@ class SSVEPApp(QWidget):
             在线接收配置
         #########################
         '''
+        print(f"【调试信息】当前接收数据状态 rec_flag = {self.rec_flag}")
         if self.rec_flag:
-            if not (com_port := self.detect_com_port()):
+            com_port = self.detect_com_port()
+            print(f"【调试信息】找到串口: {com_port}")
+            if not com_port:
                 QtWidgets.QMessageBox.critical(self, "错误", "未检测到可用串口")
                 sys.exit(1)
 
             self.serial_thread = SerialThread(com_port)
             self.serial_thread.start()
+            print(f"====== 串口线程已启动，连接端口: {com_port} ======")
+        else:
+            print("【警告】串口未启动，因为你没有勾选“在线数据”！")
 
     def initEvent(self):
 
@@ -268,12 +290,8 @@ class SSVEPApp(QWidget):
         self.buttonAbove.clicked.connect(self.demo)
 
     def detect_com_port(self):
-        """Automatically detect available COM ports, excluding virtual ports."""
-        ports = list(serial.tools.list_ports.comports())
-        for port in ports:
-            if 'Bluetooth' not in port.description and 'Virtual' not in port.description:
-                return port.device
-        return None
+        # 强制返回你在小脚本里测试成功的那个端口！注意带引号，比如 'COM7'
+        return 'COM7'
 
     # 根据开头找到所有拼音
     def find_starting_with(self, input_list, prefix):
@@ -643,13 +661,18 @@ class SSVEPApp(QWidget):
         # 接收数据
         if self.rec_flag:
             self.delay_ms(140)
-            # eeg_data = self.linkme.rec_data[-self.orgFs * self.tlen:].T
             eeg_data = self.serial_thread.get_last_data(self.orgFs * self.tlen)
             freqlist = [item for sublist in self.key_fre for item in sublist]
             np.save(f'data_save/20241013_{freqlist[self.tri_count]}Hz.npy', eeg_data)
-            eeg_data = np.array([eeg_data[i] for i in self.channel])
-            eeg_data = eeg_data.reshape(len(self.channel), self.orgFs * self.tlen)
-            self.tri_count = self.tri_count + 1
+
+            # 【修改】安全提取通道，防止索引越界
+            safe_channels = [c for c in self.channel if c < eeg_data.shape[0]]
+            if not safe_channels:
+                print(f"警告：配置的通道 {self.channel} 越界，强制使用前 8 个通道")
+                safe_channels = list(range(min(8, eeg_data.shape[0])))
+
+            eeg_data = np.array([eeg_data[i] for i in safe_channels])
+            eeg_data = eeg_data.reshape(len(safe_channels), self.orgFs * self.tlen)
 
         self.timer.stop()
         self.count = 0
