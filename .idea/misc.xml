@@ -3,5 +3,5 @@
   <component name="Black">
     <option name="sdkName" value="EEG" />
   </component>
-  <component name="ProjectRootManager" version="2" project-jdk-name="EEG" project-jdk-type="Python SDK" />
+  <component name="ProjectRootManager" version="2" project-jdk-name="YuEEG" project-jdk-type="Python SDK" />
 </project>

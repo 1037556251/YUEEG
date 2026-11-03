@@ -78,10 +78,13 @@ def initUI(self, side_space = 20, grid_space = 80, layout_space = 50, input_spac
     # 生成按钮
     for col in range(self.cols):
         for row in range(self.rows):
-            try:
-                button = ColorButton("white", self.buttonNames[col * self.rows + row])
-            except:
-                button = ColorButton("white", " ")
+            button_index = col * self.rows + row
+            button = ColorButton("white", self)
+            button.setText(
+                self.buttonNames[button_index]
+                if button_index < len(self.buttonNames)
+                else " "
+            )
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             button.clicked.connect(self.buttonClickHandler)
             self.buttons.append(button)

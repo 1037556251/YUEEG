@@ -1,4 +1,6 @@
-from scipy.signal import filtfilt, resample, butter, lfilter, decimate
+from fractions import Fraction
+
+from scipy.signal import filtfilt, resample, butter, lfilter, resample_poly
 import os
 import sys
 sys.path.append("..")  # 添加上级目录到模块搜索路径
@@ -11,6 +13,7 @@ import matplotlib.pyplot as plt
 from scipy.linalg import svd
 import math
 from scipy import signal
+from src.paths import resource_path, user_data_dir
 
 
 def check_files_format(path):
@@ -88,7 +91,7 @@ def cca_reference(list_freqs, fs, num_smpls, num_harms=3):
 Base on fbcca, but adapt to our input format
 '''
 import numpy as np
-from scipy.signal import butter, lfilter, decimate
+from scipy.signal import butter, lfilter
 
 
 def butter_lowpass(cutoff, fs, order=5):
@@ -99,76 +102,120 @@ def butter_lowpass(cutoff, fs, order=5):
 
 
 def lowpass_filter(data, cutoff, fs, order=5):
+    data = np.asarray(data, dtype=np.float64)
+    if data.ndim != 2:
+        raise ValueError("EEG 数据必须是二维数组，形状为 (通道数, 时间点数)")
+    if not np.isfinite(data).all():
+        raise ValueError("EEG 数据包含 NaN 或 Inf")
+    if not np.isfinite(fs) or fs <= 0 or not 0 < cutoff < fs / 2:
+        raise ValueError("滤波采样率或截止频率无效")
     b, a = butter_lowpass(cutoff, fs, order=order)
-    if len(data) < max(len(b), len(a)):
-        return data  # 如果数据点不足，返回原始数据
-    y = lfilter(b, a, data, axis=0)  # 滤波所有通道
-    return y
+    # 输入形状为 (通道数, 时间点数)，沿时间轴滤波。
+    return lfilter(b, a, data, axis=1)
 
 
 def downsample(data, original_fs, target_fs):
-    factor = original_fs // target_fs
-    # Lowpass filter
-    cutoff = target_fs / 2.0  # Nyquist frequency
-    filtered_data = lowpass_filter(data, cutoff, original_fs, order=5)
+    data = np.asarray(data, dtype=np.float64)
+    if data.ndim != 2:
+        raise ValueError("EEG 数据必须是二维数组，形状为 (通道数, 时间点数)")
+    if not np.isfinite(data).all():
+        raise ValueError("EEG 数据包含 NaN 或 Inf")
+    if not np.isfinite(original_fs) or not np.isfinite(target_fs) or original_fs <= 0 or target_fs <= 0:
+        raise ValueError("原始采样率和目标采样率必须为正数")
+    if target_fs > original_fs:
+        raise ValueError("目标采样率不能高于原始采样率")
 
-    # Decimate (downsample) each channel
-    downsampled_data = decimate(filtered_data, factor, axis=1, ftype='iir')
-
-    return downsampled_data
+    ratio = Fraction(float(target_fs) / float(original_fs)).limit_denominator(10000)
+    return resample_poly(data, ratio.numerator, ratio.denominator, axis=1)
 
 
 def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
-    target_fs = 250  # 目标采样率
+    target_fs = 250  # 算法参考采样率
+    data = np.asarray(data, dtype=np.float64)
+    frequencies = np.asarray(list_freqs, dtype=np.float64)
+    if data.ndim != 2 or data.shape[0] == 0:
+        raise ValueError("EEG 数据必须为非空二维数组，形状为 (通道数, 时间点数)")
+    if not np.isfinite(data).all():
+        raise ValueError("EEG 数据包含 NaN 或 Inf")
+    if data.shape[1] < 128:
+        raise ValueError("EEG 数据过短，至少需要 128 个采样点")
+    if frequencies.ndim != 1 or frequencies.size == 0 or not np.isfinite(frequencies).all():
+        raise ValueError("候选刺激频率必须是非空有限数值序列")
+    if np.any(frequencies <= 0):
+        raise ValueError("候选刺激频率必须大于 0")
+    if not isinstance(num_harms, (int, np.integer)) or num_harms < 1:
+        raise ValueError("谐波数量必须是正整数")
+    if not isinstance(num_fbs, (int, np.integer)) or not 1 <= num_fbs <= 10:
+        raise ValueError("滤波器组数量必须在 1 到 10 之间")
+    if not np.isfinite(org_fs) or org_fs <= 0:
+        raise ValueError("原始采样率必须是正数")
+    if np.max(frequencies) * num_harms >= target_fs / 2:
+        raise ValueError("最高谐波超出目标采样率的奈奎斯特频率")
 
-    # 检查原始采样率是否等于目标采样率
     if org_fs != target_fs:
-        # 如果不相等，则执行降采样
         data = downsample(data, original_fs=org_fs, target_fs=target_fs)
-    else:
-        target_fs = org_fs
+    if data.shape[1] < 128:
+        raise ValueError("重采样后的 EEG 数据过短，至少需要 128 个采样点")
 
-    fb_coefs = [math.pow(i, -1.25) + 0.25 for i in range(1, num_fbs + 1)]
-    y_ref = cca_reference(list_freqs, target_fs, data.shape[1], num_harms)
-    r = np.zeros((num_fbs, len(list_freqs)))
+    fb_coefs = np.asarray([math.pow(i, -1.25) + 0.25 for i in range(1, num_fbs + 1)])
+    y_ref = cca_reference(frequencies, target_fs, data.shape[1], num_harms)
+    r = np.full((num_fbs, len(frequencies)), np.nan, dtype=np.float64)
 
     fbdata = filterbank(data, target_fs, num_fbs)
 
     for fb_i in range(num_fbs):
         testdata = fbdata[fb_i]
         _, p = my_cca(testdata, y_ref)
+        # my_cca 保证每个参考频率都有一项分数，失败项保持 NaN，不错位。
         r[fb_i] = p
 
-    rho = np.dot(fb_coefs, r)
-    result = np.argmax(rho)
-    top_3_indices = np.argsort(rho)[-3:][::-1]  # 找出最大的三个索引，并按降序排列
+    valid = np.isfinite(r)
+    weighted_scores = np.where(valid, r, 0.0) * fb_coefs[:, None]
+    weight_sum = np.sum(valid * fb_coefs[:, None], axis=0)
+    rho = np.divide(
+        np.sum(weighted_scores, axis=0),
+        weight_sum,
+        out=np.full(len(frequencies), np.nan, dtype=np.float64),
+        where=weight_sum > 0,
+    )
+    valid_indices = np.flatnonzero(np.isfinite(rho))
+    if valid_indices.size == 0:
+        raise ValueError("所有候选频率的 CCA 计算均失败")
 
-    # 获取最大的三个索引对应的结果
-    result_top_3 = top_3_indices
-    for i in range(3):
-        print(f"第{i}，{list_freqs[result_top_3[i]]}Hz")
-    return result, abs(rho[result])
+    result = int(valid_indices[np.argmax(rho[valid_indices])])
+    top_k = min(3, valid_indices.size)
+    top_indices = valid_indices[np.argsort(rho[valid_indices])[-top_k:][::-1]]
+    for rank, index in enumerate(top_indices):
+        print(f"第{rank}，{frequencies[index]}Hz")
+    return result, abs(float(rho[result]))
 
 
 def my_cca(input_x, input_y):
+    input_x = np.asarray(input_x, dtype=np.float64)
+    input_y = np.asarray(input_y, dtype=np.float64)
+    if input_x.ndim != 2 or input_y.ndim != 3:
+        raise ValueError("CCA 输入形状必须分别为 (通道, 时间) 和 (频率, 参考维度, 时间)")
+    if input_x.shape[1] != input_y.shape[2] or input_x.shape[1] == 0:
+        raise ValueError("CCA 信号与参考信号的时间长度不一致或为空")
+    if not np.isfinite(input_x).all() or not np.isfinite(input_y).all():
+        raise ValueError("CCA 输入包含 NaN 或 Inf")
+
     p = []
     Q_x, _ = np.linalg.qr(input_x.T)
     for i_target in input_y:
         i_target = i_target.T
-        Q_y, _ = np.linalg.qr(i_target)
-        data_svd = np.dot(Q_x.T, Q_y)
         try:
+            Q_y, _ = np.linalg.qr(i_target)
+            data_svd = np.dot(Q_x.T, Q_y)
             U, S, V = svd(data_svd)
         except np.linalg.LinAlgError:
-            print("SVD did not converge for this pair of matrices.")
+            # 保留频率位置，防止后续与候选频率数组错位。
+            p.append(np.nan)
             continue
-        rho = S[0]
-        p.append(rho)
+        p.append(float(S[0]) if S.size and np.isfinite(S[0]) else np.nan)
 
-    if p:
-        result = p.index(max(p)) + 1
-    else:
-        result = None  # 如果没有成功计算出任何结果
+    valid_indices = [index for index, score in enumerate(p) if np.isfinite(score)]
+    result = max(valid_indices, key=lambda index: p[index]) + 1 if valid_indices else None
 
     return result, p
 
@@ -180,7 +227,11 @@ if __name__ == "__main__":
                 13.4, 12.4, 11.4, 10.4, 9.4, 8.4, 15.6, 14.6, 13.6, 12.6, 11.6, 10.6, 9.6, 8.6, 15.8, 14.8, 13.8, 12.8,
                 11.8, 10.8, 9.8, 8.8]
     for item in freqlist:
-        eeg_data = np.load(f'data_save/{item}Hz.npy')
+        filename = f"{item}Hz.npy"
+        data_path = user_data_dir() / "data_save" / filename
+        if not data_path.is_file():
+            data_path = resource_path("data_save", filename)
+        eeg_data = np.load(data_path)
         eeg_data = np.array([eeg_data[i - 1] for i in channel])
         result, score = fbcca_realtime(eeg_data, freqlist, 250, num_harms=3, num_fbs=5)
         # print(result, score)

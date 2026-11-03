@@ -1,3 +1,5 @@
+#include <SPI.h>
+
 // ================== 引脚定义 ==================
 // 强制写死 GPIO 数字，避开 ESP32-S3 宏冲突
 #define CS_PIN    4   // 对应板子上的 A3
@@ -11,9 +13,9 @@
 // ================== 寄存器与命令 ==================
 #define CONFIG1_REG  0x95  // 500 SPS
 #define CONFIG2_REG  0xC0  // 正常模式
-#define CONFIG3_REG  0xE0  // 内部参考，关闭右腿驱动 (适配悬空板)
-#define CHnSET_REG   0x60  // 增益24，正常电极输入
-
+#define CONFIG3_REG  0xEC  // 内部参考，打开右腿驱动
+#define CHnSET_REG   0x20  // 增益24，正常电极输入
+#define V_PER_LSB (4.5f / (4.0f * 8388608.0f))
 #define WAKEUP  0x02
 #define STANDBY 0x04
 #define RESET   0x06
@@ -69,6 +71,7 @@ void setup() {
   pinMode(MISO_PIN, INPUT);            
   pinMode(DRDY_PIN, INPUT);            
   pinMode(START_PIN, OUTPUT);          
+  SPI.begin(SCLK_PIN, MISO_PIN, MOSI_PIN, CS_PIN);
   pinMode(RESET_PIN, OUTPUT);          
 
   digitalWrite(CS_PIN, HIGH);          
@@ -101,23 +104,28 @@ void setup() {
 void loop() {                          
   // 串口命令切换模式 (在 Python 脚本里也可以发指令)
   if (Serial.available()) {            
-    char cmd = Serial.read();          
-    if (cmd == '1') {                  
-      currentMode = MODE_CONTINUOUS_READ; 
-      startContinuousReadMode();       
-    } else if (cmd == '2') {           
-      currentMode = MODE_IMPEDANCE_MEASURE; 
-      startImpedanceMeasurementMode(); 
-    } else if (cmd == '3') {           
-      currentMode = MODE_SELF_TEST;    
-      startSelfTestMode();             
+    char cmd = Serial.read(); 
+    if (cmd == '1' || cmd == '2' || cmd == '3') {
+    // 清空可能残留的脏数据
+    while(Serial.available()) Serial.read(); 
+    
+      if (cmd == '1') {                  
+        currentMode = MODE_CONTINUOUS_READ; 
+        startContinuousReadMode();       
+      } else if (cmd == '2') {           
+        currentMode = MODE_IMPEDANCE_MEASURE; 
+        startImpedanceMeasurementMode(); 
+      } else if (cmd == '3') {           
+       currentMode = MODE_SELF_TEST;    
+        startSelfTestMode();             
+      }
     }                                  
   }                                    
 
-  // 轮询 DRDY，低电平表示有新数据，立刻读取并打包发送
-  if (digitalRead(DRDY_PIN) == LOW) {  
-    readAndSendData();                        
-  }                                    
+  // DRDY 低电平表示新数据就绪；立即启动 SPI 读取，首个 SCLK 边沿会释放 DRDY.
+  if (digitalRead(DRDY_PIN) == LOW) {
+    readAndSendData();
+  }
 }                                      
 
 // ================== 模式配置 ==================
@@ -127,7 +135,7 @@ void startContinuousReadMode() {
   writeRegister(0x02, CONFIG2_REG);    
   writeRegister(0x03, CONFIG3_REG);    
   for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, CHnSET_REG); 
-  writeRegister(0x15, 0x00);           // 关闭 SRB1
+  writeRegister(0x15, 0x20);           // 关闭 SRB1
 
   writeRegister(0x04, 0x00);           // 关导联
   writeRegister(0x0F, 0x00);           
@@ -150,7 +158,7 @@ void startImpedanceMeasurementMode() {
 void startSelfTestMode() {             
   sendCommand(SDATAC);                 
   writeRegister(0x01, 0x95);           
-  writeRegister(0x02, 0xD1);           // 开启测试信号
+  writeRegister(0x02, 0xF4);           // 开启测试信号
   writeRegister(0x03, CONFIG3_REG);    
   for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, 0x65); 
   sendCommand(START);                  
@@ -164,7 +172,7 @@ void initADS1299() {
   writeRegister(0x02, CONFIG2_REG);    
   writeRegister(0x03, CONFIG3_REG);    
   for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, CHnSET_REG); 
-  writeRegister(0x15, 0x00);           
+  writeRegister(0x15, 0x20);           
 
   writeRegister(0x04, 0x00);           
   writeRegister(0x0F, 0x00);           
@@ -176,70 +184,62 @@ void initADS1299() {
 
 // ================== 数据读取与发送 ==================
 // 【核心修改】读取后不再打印文本，而是打包成二进制流发送
-void readAndSendData() {              
-  while(digitalRead(DRDY_PIN) == LOW); // 防止重复读取
-  
-  byte data[27];                       
-  digitalWrite(CS_PIN, LOW);           
-  for (int i = 0; i < 27; i++) data[i] = softTransfer(0x00); 
-  digitalWrite(CS_PIN, HIGH);          
+void readAndSendData() {
+  // 已由 loop() 确认 DRDY 为低；不能在这里等待 DRDY 变高。
+  // ADS1299 在读取时的首个 SCLK 下降沿会将 DRDY 拉高。
+  byte data[27];
+  digitalWrite(CS_PIN, LOW);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE1));
+  for (int i = 0; i < 27; i++) {
+    data[i] = SPI.transfer(0x00);
+  }
+  SPI.endTransaction();
+  digitalWrite(CS_PIN, HIGH);
 
-  for (int i = 0; i < 8; i++) {        
-    long raw = ((long)data[3*i+3] << 16) | ((long)data[3*i+4] << 8) | data[3*i+5]; 
-    if (raw & 0x800000) raw |= 0xFF000000; 
-    
-    // 计算电压值 (float格式)
-    float vPerLSB = 4.5f / (24.0f * 8388608.0f); 
-    // 存入结构体数组中
-    txFrame.ch[i] = (float)raw * vPerLSB; 
-  }                                      
+  for (int i = 0; i < 8; i++) {
+    long raw = ((long)data[3 * i + 3] << 16) |
+               ((long)data[3 * i + 4] << 8) |
+               data[3 * i + 5];
+    if (raw & 0x800000) raw |= 0xFF000000;
+    txFrame.ch[i] = (float)raw * V_PER_LSB;
+  }
 
-  // 直接发送 35 字节的二进制数据块（绕过 Serial.print，光速传输）
+  // 35 字节二进制帧；921600 波特率下带宽充足。
   Serial.write((uint8_t*)&txFrame, sizeof(txFrame));
 }
-
 // ================== 底层 SPI 操作 ==================
 byte softTransfer(byte data) {
-  byte recv = 0;                       
-  for (int i = 7; i >= 0; i--) {       
-    if (data & (1 << i)) digitalWrite(MOSI_PIN, HIGH); 
-    else digitalWrite(MOSI_PIN, LOW);
-    delayMicroseconds(1);              
-    
-    digitalWrite(SCLK_PIN, HIGH);      
-    delayMicroseconds(1);
-    
-    if (digitalRead(MISO_PIN) == HIGH) recv |= (1 << i); 
-    
-    digitalWrite(SCLK_PIN, LOW);       
-    delayMicroseconds(1);
-  }
-  return recv;                         
+  // 保留原函数名以兼容寄存器读写调用，底层改用 ESP32 硬件 SPI。
+  return SPI.transfer(data);
+}
+void sendCommand(byte cmd) {
+  digitalWrite(CS_PIN, LOW);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE1));
+  softTransfer(cmd);
+  SPI.endTransaction();
+  digitalWrite(CS_PIN, HIGH);
 }
 
-void sendCommand(byte cmd) {             
-  digitalWrite(CS_PIN, LOW);             
-  softTransfer(cmd);                     
-  digitalWrite(CS_PIN, HIGH);            
-}                                        
+void writeRegister(byte reg, byte value) {
+  digitalWrite(CS_PIN, LOW);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE1));
+  softTransfer(WREG | reg);
+  softTransfer(0x00);
+  softTransfer(value);
+  SPI.endTransaction();
+  digitalWrite(CS_PIN, HIGH);
+}
 
-void writeRegister(byte reg, byte value) { 
-  digitalWrite(CS_PIN, LOW);             
-  softTransfer(WREG | reg);              
-  softTransfer(0x00);                    
-  softTransfer(value);                   
-  digitalWrite(CS_PIN, HIGH);            
-}                                        
-
-byte readRegister(byte reg) {            
-  digitalWrite(CS_PIN, LOW);             
-  softTransfer(RREG | reg);              
-  softTransfer(0x00);                    
-  byte val = softTransfer(0x00);         
-  digitalWrite(CS_PIN, HIGH);            
-  return val;                            
-}                                        
-
+byte readRegister(byte reg) {
+  digitalWrite(CS_PIN, LOW);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE1));
+  softTransfer(RREG | reg);
+  softTransfer(0x00);
+  byte val = softTransfer(0x00);
+  SPI.endTransaction();
+  digitalWrite(CS_PIN, HIGH);
+  return val;
+}
 void getDeviceID() {                     
   byte id = readRegister(0x00);          
   Serial.print("Device ID: 0b");         

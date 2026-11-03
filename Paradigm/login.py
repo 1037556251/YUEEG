@@ -10,6 +10,7 @@ Copyright © : 2021年 赛博智能车实验室. All rights reserved.
 from ui.login_ui import Ui_MainWindow
 
 import sys
+import logging
 import pandas as pd
 import numpy as np
 import serial
@@ -20,6 +21,7 @@ from PyQt5.QtGui import QColor, QIcon, QCursor, QPixmap
 from PyQt5.QtWidgets import QDesktopWidget, QMainWindow, QApplication, QPushButton
 import time
 import os
+from src.paths import resource_path
 
 class LOGIN(QMainWindow, Ui_MainWindow):
 
@@ -32,19 +34,22 @@ class LOGIN(QMainWindow, Ui_MainWindow):
         self.anim = None
         self.Com_Dict = None
         self.setWindowTitle("BCI参数配置") # 改一下标题
-        self.setWindowIcon(QIcon("ui/mylogo.jpg"))
+        self.setWindowIcon(QIcon(str(resource_path("ui", "mylogo.jpg"))))
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
         self.setWindowFlags(Qt.FramelessWindowHint)
 
         try:
-            df = pd.read_csv('./usr/data.csv')
+            df = pd.read_csv(resource_path("usr", "data.csv"))
             tmp_data = np.array(df)
             self.data = np.delete(tmp_data, 0, axis=1).tolist()
             self.data = [[str(i) for i in self.data[j]] for j in range(len(self.data))]
-        except:
+        except FileNotFoundError:
+            self.data = []
+        except (OSError, ValueError, pd.errors.ParserError):
+            logging.exception("读取可选用户数据文件失败")
             self.data = []
 
-        self.label_pix.setPixmap(QPixmap("ui/logo.png"))
+        self.label_pix.setPixmap(QPixmap(str(resource_path("ui", "logo.png"))))
         self.label_pix.setScaledContents(True)
         self.e = 1
         self.init()
@@ -70,6 +75,14 @@ class LOGIN(QMainWindow, Ui_MainWindow):
         # 获取配置页面的 widget 对象
         config_widget = self.tabWidget.widget(config_index)
 
+        # 串口必须由用户明确选择；存在多个设备时不预选任何设备。
+        self.serial_port_label = QtWidgets.QLabel("脑电设备串口", config_widget)
+        self.comboBox_serial_port = QtWidgets.QComboBox(config_widget)
+        self.comboBox_serial_port.setObjectName("comboBox_serial_port")
+        self.verticalLayout_5.addWidget(self.serial_port_label)
+        self.verticalLayout_5.addWidget(self.comboBox_serial_port)
+        self.refresh_serial_ports()
+
         # 动态创建“开始测试”按钮
         self.btn_start_test = QPushButton("开始测试", config_widget)
         self.btn_start_test.setCursor(QCursor(Qt.PointingHandCursor))
@@ -78,21 +91,48 @@ class LOGIN(QMainWindow, Ui_MainWindow):
         )
 
         # 动态添加到布局中
-        if config_widget.layout() is not None:
+        if isinstance(config_widget.layout(), QtWidgets.QGridLayout):
+            config_widget.layout().addWidget(
+                self.btn_start_test,
+                config_widget.layout().rowCount(),
+                0,
+                1,
+                max(1, config_widget.layout().columnCount()),
+            )
+        elif config_widget.layout() is not None:
             config_widget.layout().addWidget(self.btn_start_test)
         else:
             self.btn_start_test.setGeometry(50, 550, 350, 50)
 
     def port_check(self):
-        # 检测所有存在的串口,将信息存储在字典中
+        self.refresh_serial_ports()
+
+    def refresh_serial_ports(self):
+        """刷新串口列表；只有唯一设备时才自动选中。"""
+        selected = self.comboBox_serial_port.currentData() if hasattr(self, "comboBox_serial_port") else None
         self.Com_Dict = {}
         port_list = list(serial.tools.list_ports.comports())
-
         for port in port_list:
-            self.Com_Dict["%s" % port[0]] = "%s" % port[1]
+            self.Com_Dict[port.device] = port.description or "未提供描述"
 
-        if len(self.Com_Dict) == 0:
-            self.check.setText(" 无串口")
+        self.comboBox_serial_port.blockSignals(True)
+        self.comboBox_serial_port.clear()
+        self.comboBox_serial_port.addItem("请选择串口" if port_list else "未检测到串口", None)
+        for port in port_list:
+            label = "{} — {}".format(port.device, port.description or "未知设备")
+            self.comboBox_serial_port.addItem(label, port.device)
+
+        if selected:
+            index = self.comboBox_serial_port.findData(selected)
+            if index >= 0:
+                self.comboBox_serial_port.setCurrentIndex(index)
+        elif len(port_list) == 1:
+            self.comboBox_serial_port.setCurrentIndex(1)
+        else:
+            self.comboBox_serial_port.setCurrentIndex(0)
+        self.comboBox_serial_port.blockSignals(False)
+
+        self.check.setText("检测到 {} 个串口".format(len(port_list)) if port_list else "无串口")
 
     def keyPressEvent(self, QKeyEvent):
         """快捷键"""
