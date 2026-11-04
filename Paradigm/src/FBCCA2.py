@@ -1,19 +1,36 @@
 from fractions import Fraction
 
-from scipy.signal import filtfilt, resample, butter, lfilter, resample_poly
+from scipy.signal import butter, lfilter, resample_poly
 import os
 import sys
 sys.path.append("..")  # 添加上级目录到模块搜索路径
-from src.filterbank import filterbank
-from scipy.fftpack import fft,ifft
-from matplotlib.pylab import plt
 import numpy as np
-import matplotlib.pyplot as plt
 
 from scipy.linalg import svd
 import math
 from scipy import signal
 from src.paths import resource_path, user_data_dir
+
+
+def filterbank(eeg, samp_rate, num_fbs):
+    """把 EEG 拆成多个子带（原 src/filterbank.py，唯一调用者就是本模块）。"""
+    y = []
+    # 设计陷波滤波器
+    f0 = 50
+    q = 30
+    high_pass = 90
+    # 目标基频最低为 6 Hz；首子带必须低于该频率，后续子带逐步提高下限。
+    passband = [4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
+    notch_b, notch_a = signal.iircomb(f0, q, ftype='notch', fs=samp_rate)
+    eeg = signal.filtfilt(notch_b, notch_a, eeg)
+
+    for fb_i in range(num_fbs):
+        [N, Wn] = signal.cheb1ord([passband[fb_i], high_pass], [passband[fb_i]-2, high_pass + 10], 3, 40, fs=samp_rate)
+        [B, A] = signal.cheby1(N, 0.5, Wn, 'bandpass', fs=samp_rate)
+        y.append(signal.filtfilt(B, A, eeg))
+
+    y = np.array(y)
+    return y
 
 
 def check_files_format(path):
@@ -90,8 +107,6 @@ def cca_reference(list_freqs, fs, num_smpls, num_harms=3):
 '''
 Base on fbcca, but adapt to our input format
 '''
-import numpy as np
-from scipy.signal import butter, lfilter
 
 
 def butter_lowpass(cutoff, fs, order=5):
@@ -130,7 +145,7 @@ def downsample(data, original_fs, target_fs):
 
 
 def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
-    target_fs = 250  # 算法参考采样率
+    target_fs =500 # 算法参考采样率
     data = np.asarray(data, dtype=np.float64)
     frequencies = np.asarray(list_freqs, dtype=np.float64)
     if data.ndim != 2 or data.shape[0] == 0:
@@ -170,14 +185,10 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
         r[fb_i] = p
 
     valid = np.isfinite(r)
-    weighted_scores = np.where(valid, r, 0.0) * fb_coefs[:, None]
-    weight_sum = np.sum(valid * fb_coefs[:, None], axis=0)
-    rho = np.divide(
-        np.sum(weighted_scores, axis=0),
-        weight_sum,
-        out=np.full(len(frequencies), np.nan, dtype=np.float64),
-        where=weight_sum > 0,
-    )
+    # FBCCA 标准融合：对子带 canonical correlation 做加权平方和。
+    weighted_scores = np.where(valid, r ** 2, 0.0) * fb_coefs[:, None]
+    rho = np.sum(weighted_scores, axis=0)
+    rho[np.sum(valid, axis=0) == 0] = np.nan
     valid_indices = np.flatnonzero(np.isfinite(rho))
     if valid_indices.size == 0:
         raise ValueError("所有候选频率的 CCA 计算均失败")
@@ -187,7 +198,8 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
     top_indices = valid_indices[np.argsort(rho[valid_indices])[-top_k:][::-1]]
     for rank, index in enumerate(top_indices):
         print(f"第{rank}，{frequencies[index]}Hz")
-    return result, abs(float(rho[result]))
+    # 返回 FBCCA 加权分数（sum(w*rho^2)），不是单个相关系数。
+    return result, float(rho[result])
 
 
 def my_cca(input_x, input_y):
@@ -201,11 +213,26 @@ def my_cca(input_x, input_y):
         raise ValueError("CCA 输入包含 NaN 或 Inf")
 
     p = []
-    Q_x, _ = np.linalg.qr(input_x.T)
+    # 先去均值，再用 SVD 截断数值零空间；不显式求逆协方差矩阵。
+    x_centered = input_x.T - np.mean(input_x.T, axis=0, keepdims=True)
+
+    def orthonormal_basis(matrix):
+        u, singular_values, _ = svd(matrix, full_matrices=False)
+        if singular_values.size == 0 or singular_values[0] == 0:
+            return u[:, :0]
+        tolerance = (np.finfo(np.float64).eps * max(matrix.shape)
+                     * singular_values[0])
+        return u[:, singular_values > tolerance]
+
+    Q_x = orthonormal_basis(x_centered)
     for i_target in input_y:
         i_target = i_target.T
         try:
-            Q_y, _ = np.linalg.qr(i_target)
+            i_target = i_target - np.mean(i_target, axis=0, keepdims=True)
+            Q_y = orthonormal_basis(i_target)
+            if Q_x.shape[1] == 0 or Q_y.shape[1] == 0:
+                p.append(np.nan)
+                continue
             data_svd = np.dot(Q_x.T, Q_y)
             U, S, V = svd(data_svd)
         except np.linalg.LinAlgError:

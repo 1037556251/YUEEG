@@ -1,101 +1,207 @@
 
-from PyQt5.QtCore import *
-from PyQt5.QtGui import *
-from PyQt5.QtWidgets import *
-from qfluentwidgets import *
+"""SSVEP 检测界面：4 个刺激目标 + 识别结果（频率 / 分数）。
+
+只负责搭控件，闪烁与识别逻辑在 ssvep_paradigm.SSVEPApp。
+"""
+
+import serial.tools.list_ports
+from pathlib import Path
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor, QFont, QIcon, QPainter
+from PyQt5.QtWidgets import (
+    QComboBox,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+BACKGROUND = "#101317"
+PANEL = "#1B2027"
+ACCENT = "#4CC2C4"
+WIN_COLOR = "#E8B04B"
+WINDOW_ICON = Path(__file__).resolve().parent / "mylogo.jpg"
+
+
 class ColorButton(QPushButton):
+    """闪烁按钮：背景色由刺激序列驱动。"""
+
     def __init__(self, initial_color, parent=None):
         super().__init__(parent)
-        self.setStyleSheet(f"background-color: {initial_color};")
+        self._button_color = QColor(initial_color)
 
     def changeColor(self, new_color):
-        if type(new_color) in [int, float]:
-            self.setStyleSheet(f"background-color: rgb({new_color}, {new_color}, {new_color});")
+        if isinstance(new_color, (int, float)):
+            shade = max(0, min(255, int(new_color)))
+            self._button_color = QColor(shade, shade, shade)
         else:
-            self.setStyleSheet(f"background-color: {new_color};")
+            self._button_color = QColor(new_color)
+        self.update()
 
-def initUI(self, side_space = 20, grid_space = 80, layout_space = 50, input_space = 10, fontnum = 40):
-    '''
-    #########################
-        UI界面配置
-    #########################
-    '''
-    # side_space = 20  # 两侧空白宽度
-    # grid_space = 80  # 键盘间隔
-    # layout_space = 50  # 布局间隔
-    # input_space = 10  # 输入间隔
-    # fontnum = 40  # 字体大小
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self._button_color)
+        painter.drawRoundedRect(self.rect(), 12, 12)
+        painter.setPen(QColor("#101317"))
+        painter.setFont(self.font())
+        painter.drawText(self.rect(), Qt.AlignCenter, self.text())
 
-    # 主窗口设置
-    self.setWindowTitle("5x8 Button Matrix with SSVEP")
-    if self.fsc_flag:
-        self.setWindowFlags(Qt.FramelessWindowHint)
-        self.resize(QDesktopWidget().screenGeometry().width(), QDesktopWidget().screenGeometry().height())
-        # self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-        self.setFixedSize(self.width(), self.height())
 
-    # 添加布局
-    self.layout = QVBoxLayout(self)
-    self.gridLayout = QGridLayout()
-    self.inputLayout = QVBoxLayout()
-    self.topLayout = QHBoxLayout()
-    # 添加控件
-    self.inputField = LineEdit()
-    self.choseField = LineEdit()
-    self.buttonAbove = PushButton("开始")
-    self.buttonAbove.setCursor(QCursor(Qt.PointingHandCursor))
-
-    # 调整间隙
-    self.layout.setSpacing(layout_space)
-    self.gridLayout.setSpacing(grid_space)
-    self.inputLayout.setSpacing(input_space)
-
-    # 添加侧边的间距
-    leftSpacer = QSpacerItem(side_space, 20, QSizePolicy.Fixed, QSizePolicy.Expanding)
-    rightSpacer = QSpacerItem(side_space, 20, QSizePolicy.Fixed, QSizePolicy.Expanding)
-    downSpacer = QSpacerItem(20, 20, QSizePolicy.Fixed, QSizePolicy.Fixed)
-    self.gridLayout.addItem(leftSpacer, 0, 0)
-    self.gridLayout.addItem(rightSpacer, 0, 6)
-    self.inputField.setMaximumHeight(60)
-    self.choseField.setMaximumHeight(40)
-
-    # 设置控件大小
-    # self.setStyleSheet(f"background-color: rgb(10, 10, 10);")
-    self.inputField.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-    self.choseField.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    self.buttonAbove.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-    # self.buttonBelow.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-
-    # 设置样式
-    self.buttonAbove.setStyleSheet("background-color: grey;color: white;")
-    # self.buttonBelow.setStyleSheet("background-color: grey;color: white;")
-    self.inputField.setStyleSheet("background-color: grey")
-    self.choseField.setStyleSheet("background-color: grey")
+def initUI(self, with_monitor=False):
+    """按 4 个目标搭建界面（调用方是 SSVEPApp 实例）。"""
+    self.setWindowTitle("YuEEG · SSVEP 检测（4 目标）")
+    self.setWindowIcon(QIcon(str(WINDOW_ICON)))
+    self.resize(720, 820)
     self.setStyleSheet(
-        f"border-radius: 10px;font-family: 微软雅黑;font-size: {fontnum}px;background-color: rgb(10, 10, 10);")
+        "QWidget {{ background-color: {}; color: #E6EAF0; "
+        "font-family: '微软雅黑', 'Microsoft YaHei'; }}".format(BACKGROUND)
+    )
 
-    # 生成按钮
-    for col in range(self.cols):
-        for row in range(self.rows):
-            button_index = col * self.rows + row
-            button = ColorButton("white", self)
-            button.setText(
-                self.buttonNames[button_index]
-                if button_index < len(self.buttonNames)
-                else " "
-            )
-            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            button.clicked.connect(self.buttonClickHandler)
-            self.buttons.append(button)
-            self.gridLayout.addWidget(button, col, row + 1)
+    if with_monitor:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+    else:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(16)
 
-    # 添加layout
-    self.inputLayout.addWidget(self.inputField)
-    self.inputLayout.addWidget(self.choseField)
-    self.topLayout.addLayout(self.inputLayout)
-    self.topLayout.addWidget(self.buttonAbove)
-    self.layout.addLayout(self.topLayout)
-    self.layout.addLayout(self.gridLayout)
-    self.layout.addItem(downSpacer)
-    # self.layout.addWidget(self.buttonBelow, alignment=Qt.AlignCenter)
+    # ---------- 顶部：串口 + 控制 ----------
+    top = QHBoxLayout()
+    self.labelStatus = QLabel("串口未连接")
+    self.labelStatus.setStyleSheet("color: #93A1B3; font-size: 13px;")
+
+    self.comboPort = QComboBox()
+    self.comboPort.setMinimumWidth(150)
+    self.comboPort.setStyleSheet(
+        "QComboBox {{ background: {}; border: 1px solid #2A313B; "
+        "border-radius: 8px; padding: 6px 10px; }}".format(PANEL)
+    )
+    refresh_serial_ports(self)
+
+    self.btnRefresh = QPushButton("刷新")
+    self.btnRefresh.setCursor(Qt.PointingHandCursor)
+    self.btnRefresh.setStyleSheet(
+        "QPushButton {{ background: {}; border: 1px solid #2A313B; "
+        "border-radius: 8px; padding: 6px 12px; }}".format(PANEL)
+    )
+    self.btnRefresh.clicked.connect(lambda: refresh_serial_ports(self))
+
+    self.buttonAbove = QPushButton("开始")
+    self.buttonAbove.setCursor(Qt.PointingHandCursor)
+    self.buttonAbove.setMinimumWidth(130)
+    self.buttonAbove.setStyleSheet(
+        "QPushButton {{ background: {}; color: #0B0E11; font-weight: bold; "
+        "border: none; border-radius: 10px; padding: 10px 18px; font-size: 15px; }}"
+        "QPushButton:disabled {{ background: #3A424E; color: #8A94A2; }}".format(ACCENT)
+    )
+
+    top.addWidget(self.comboPort)
+    top.addWidget(self.btnRefresh)
+    top.addWidget(self.labelStatus, 1)
+    top.addWidget(self.buttonAbove)
+    root.addLayout(top)
+
+    # ---------- 中部：4 个刺激目标 ----------
+    stimulus_area = QWidget(self)
+    grid = QGridLayout(stimulus_area) if with_monitor else QGridLayout()
+    grid.setContentsMargins(10, 8, 10, 8)
+    grid.setHorizontalSpacing(26 if with_monitor else 18)
+    grid.setVerticalSpacing(22 if with_monitor else 18)
+    if with_monitor:
+        # 四个刺激位于整个主显示区四角；EEG 监视器位于中心。
+        grid.setColumnStretch(0, 2)
+        grid.setColumnStretch(1, 4)
+        grid.setColumnStretch(2, 2)
+        grid.setRowStretch(0, 1)
+        grid.setRowStretch(1, 4)
+        grid.setRowStretch(2, 1)
+        self._monitor_container = QWidget(stimulus_area)
+        self._monitor_container.setMinimumSize(500, 205)
+        grid.addWidget(self._monitor_container, 1, 1)
+
+    frequencies = self.target_frequencies()
+    for index, frequency in enumerate(frequencies):
+        button = ColorButton("white", self)
+        button.setText("F{}\n{:.2f} Hz".format(index + 1, frequency))
+        font = QFont("微软雅黑", 20)
+        font.setBold(True)
+        button.setFont(font)
+        button.setMinimumHeight(112 if with_monitor else 110)
+        if with_monitor:
+            # 固定在角落单元格中，约为此前铺满单元格时的一半尺寸。
+            button.setFixedSize(180, 90)
+        button.setFocusPolicy(Qt.NoFocus)
+        self.buttons.append(button)
+        if with_monitor:
+            corner_positions = ((0, 0), (0, 2), (2, 0), (2, 2))
+            grid.addWidget(button, *corner_positions[index])
+        else:
+            grid.addWidget(button, index, 0)
+
+    if with_monitor:
+        root.addWidget(stimulus_area, 1)
+    else:
+        root.addLayout(grid, 1)
+
+    # ---------- 底部：识别结果 ----------
+    result_panel = QWidget()
+    result_panel.setStyleSheet(
+        "background: {}; border-radius: 14px;".format(PANEL)
+    )
+    result_layout = QVBoxLayout(result_panel)
+    result_layout.setContentsMargins(20, 16, 20, 16)
+    result_layout.setSpacing(6)
+
+    caption = QLabel("识别结果")
+    caption.setStyleSheet("color: #93A1B3; font-size: 13px;")
+
+    self.labelFreq = QLabel("—")
+    self.labelFreq.setStyleSheet(
+        "color: {}; font-size: 46px; font-weight: bold;".format(WIN_COLOR)
+    )
+
+    self.labelScore = QLabel("等待采集")
+    self.labelScore.setStyleSheet("color: #C9D3E0; font-size: 16px;")
+
+    self.labelHistory = QLabel("历史：—")
+    self.labelHistory.setWordWrap(True)
+    self.labelHistory.setStyleSheet("color: #7F8B9C; font-size: 12px;")
+
+    result_layout.addWidget(caption)
+    result_layout.addWidget(self.labelFreq)
+    result_layout.addWidget(self.labelScore)
+    result_layout.addWidget(self.labelHistory)
+    root.addWidget(result_panel)
+
+    self._result_panel = result_panel
+
+
+def refresh_serial_ports(self):
+    """重新扫描串口并刷新下拉框；顺带更新状态提示，便于排查连不上。"""
+    current = self.comboPort.currentData() if self.comboPort.count() else None
+    self.comboPort.clear()
+    ports = [port.device for port in serial.tools.list_ports.comports()]
+    for device in ports:
+        self.comboPort.addItem(device, device)
+
+    if current in ports:
+        self.comboPort.setCurrentIndex(ports.index(current))
+    elif "COM7" in ports:
+        self.comboPort.setCurrentIndex(ports.index("COM7"))
+    elif not ports:
+        self.comboPort.addItem("未发现串口", None)
+
+    if not hasattr(self, "labelStatus"):
+        return
+    if not ports:
+        self.labelStatus.setText("未发现串口，请检查 USB 与驱动后点“刷新”")
+        self.labelStatus.setStyleSheet("color: #E06C75; font-size: 13px;")
+    elif not getattr(self, "_serial_connected", False):
+        self.labelStatus.setText("已找到 {} 个串口，选择后点“开始”".format(len(ports)))
+        self.labelStatus.setStyleSheet("color: #93A1B3; font-size: 13px;")

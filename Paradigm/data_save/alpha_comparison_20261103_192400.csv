@@ -1,0 +1,5 @@
+﻿record_type,elapsed_seconds,eye_state,channel,alpha_power_uV2,epochs
+marker,4.744,停止记录,,,
+mode,4.744,,正常采集命令已发送,,
+marker,28.066,停止记录,,,
+mode,28.066,,正常采集命令已发送,,

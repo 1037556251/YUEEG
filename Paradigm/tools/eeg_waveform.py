@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """实时 EEG 波形与基础信号质量检查器（串口版）。
 
-默认串口帧格式：AA 55 + 8 个 little-endian float32 + 5A。
+帧格式与串口参数由 ``src/eeg_protocol.py`` 统一定义。
 按实际设备修改下方配置。绝对幅值/削顶阈值需结合设备量程校准后再启用。
+
+用法：
+    python tools/eeg_waveform.py                 # 8 通道实时检查器
+    python tools/eeg_waveform.py --port COM5
 """
 
+import argparse
 import logging
 import csv
-import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -22,24 +27,30 @@ import numpy as np
 import serial
 from scipy import signal
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.eeg_protocol import (  # noqa: E402  (需先完成 sys.path 注入)
+    BAUD_RATE,
+    CHANNEL_COUNT,
+    DEFAULT_PORT,
+    SAMPLE_RATE,
+    FrameDecoder,
+)
+
 
 # -------------------- 设备配置 --------------------
-SERIAL_PORT = "COM7"
-BAUD_RATE = 921600
-SAMPLE_RATE = 500
-CHANNEL_COUNT = 8
+SERIAL_PORT = DEFAULT_PORT
 # 按下位机 CH1→CH8 的实际接线顺序。
 CHANNEL_NAMES = ["T5", "P3", "Pz", "P4", "T6", "O1", "Oz", "O2"]
 # 通道索引从 0 开始；对应 CH6、CH7、CH8。
 OCCIPITAL_CHANNELS = {"O1": 5, "Oz": 6, "O2": 7}
-HEADER = b"\xAA\x55"
-TAIL = 0x5A
-FRAME_SIZE = 2 + CHANNEL_COUNT * 4 + 1
 
 # -------------------- 显示与质量判断配置 --------------------
 WINDOW_SECONDS = 10
 ANIMATION_INTERVAL_MS = 5  # 目标约 200 FPS；实际帧率取决于绘图性能
-FILTER_LOW_HZ = 5.0
+FILTER_LOW_HZ = 4.0
 FILTER_HIGH_HZ = 20.0
 BROADBAND_LOW_HZ = 1.0
 BROADBAND_HIGH_HZ = 40.0
@@ -47,7 +58,7 @@ BROADBAND_HIGH_HZ = 40.0
 # 当前 ADS1299 固件以伏特输出，界面换算为微伏显示。
 DISPLAY_SCALE = 1e6
 DISPLAY_UNIT = "µV"
-FIXED_Y_LIMIT_UV = 50  # 固定量程模式的纵轴半幅，单位 µV
+FIXED_Y_LIMIT_UV = 30  # 固定量程模式的纵轴半幅，单位 µV
 # 确认设备量程/电极条件后填写；单位为 µV。默认不误判未知情况。
 MIN_PEAK_TO_PEAK = None  # 低于此峰峰值时提示“幅值偏低”
 MAX_PEAK_TO_PEAK = None  # 高于此峰峰值时提示“幅值偏高/可能饱和”
@@ -101,6 +112,7 @@ class SerialEEGReader(threading.Thread):
         self.invalid_float_frames = 0
         self.serial_port = None
         self.started_at = None
+        self.decoder = FrameDecoder()
 
     def stop(self):
         self.stop_event.set()
@@ -143,7 +155,6 @@ class SerialEEGReader(threading.Thread):
         return data, filtered, status, counts, started_at
 
     def run(self):
-        rx_buffer = bytearray()
         try:
             self.serial_port = serial.Serial(self.port, baudrate=BAUD_RATE, timeout=0.05)
             with self.lock:
@@ -153,8 +164,7 @@ class SerialEEGReader(threading.Thread):
                 waiting = self.serial_port.in_waiting
                 chunk = self.serial_port.read(min(waiting, 4096) if waiting else 1)
                 if chunk:
-                    rx_buffer.extend(chunk)
-                    self._parse_available_frames(rx_buffer)
+                    self._consume(chunk)
         except (serial.SerialException, OSError) as error:
             with self.lock:
                 self.status = "串口连接/读取失败：{}".format(error)
@@ -171,33 +181,12 @@ class SerialEEGReader(threading.Thread):
                 except (serial.SerialException, OSError):
                     logging.exception("关闭串口失败")
 
-    def _parse_available_frames(self, rx_buffer):
-        while True:
-            header_index = rx_buffer.find(HEADER)
-            if header_index < 0:
-                # 保留末尾 AA，兼容包头跨越两次 read() 的情况。
-                rx_buffer[:] = rx_buffer[-1:] if rx_buffer.endswith(HEADER[:1]) else b""
-                return
-            if header_index:
-                del rx_buffer[:header_index]
-            if len(rx_buffer) < FRAME_SIZE:
-                return
-
-            if rx_buffer[FRAME_SIZE - 1] != TAIL:
-                with self.lock:
-                    self.tail_errors += 1
-                del rx_buffer[0]
-                continue
-
-            values = struct.unpack_from("<{}f".format(CHANNEL_COUNT), rx_buffer, len(HEADER))
-            del rx_buffer[:FRAME_SIZE]
-            if not np.isfinite(values).all():
-                with self.lock:
-                    self.invalid_float_frames += 1
-                continue
-
-            with self.lock:
-                sos = self.filters[self.filter_mode]
+    def _consume(self, chunk):
+        """把新到的字节交给协议解码器，并更新滤波缓存与统计。"""
+        frames = self.decoder.feed(chunk)
+        with self.lock:
+            sos = self.filters[self.filter_mode]
+            for values in frames:
                 for index, (channel, filtered_channel, value) in enumerate(
                         zip(self.channels, self.filtered_channels, values)):
                     channel.append(value)
@@ -210,6 +199,10 @@ class SerialEEGReader(threading.Thread):
                     )
                     filtered_channel.append(filtered_value[0])
                 self.valid_frames += 1
+            # 包尾错误 / 非有限值计数由解码器累计，这里滚动同步。
+            self.tail_errors = self.decoder.tail_errors
+            self.invalid_float_frames = self.decoder.nan_inf_frames
+            if frames:
                 self.status = "已连接 {}，正在接收".format(self.port)
                 if self.started_at is None:
                     self.started_at = time.monotonic()
@@ -286,7 +279,7 @@ def estimate_lead_impedance_kohm(values_uv):
     return float(voltage_rms_v / fundamental_current_rms_a / 1e3)
 
 
-def main():
+def main(port=None):
     window_size = max(2, int(SAMPLE_RATE * WINDOW_SECONDS))
     channel_names = [
         CHANNEL_NAMES[index] if index < len(CHANNEL_NAMES) else "CH{}".format(index + 1)
@@ -313,12 +306,12 @@ def main():
     active_closed_span = None
     records = []
     saved_message = ""
-    output_dir = Path(__file__).resolve().parent / "data_save"
+    output_dir = PROJECT_ROOT / "data_save"
     output_path = output_dir / "alpha_comparison_{}.csv".format(
         datetime.now().strftime("%Y%m%d_%H%M%S")
     )
     eye_buttons = {}
-    reader = SerialEEGReader(SERIAL_PORT)
+    reader = SerialEEGReader(port or SERIAL_PORT)
 
     plt.style.use("dark_background")
     # Windows 常见中文字体优先；不存在的字体会自动跳过，避免标题和状态栏显示方框。
@@ -677,6 +670,15 @@ def main():
         _ = buttons
 
 
+def build_parser():
+    parser = argparse.ArgumentParser(description="YuEEG 实时波形查看")
+    parser.add_argument(
+        "--port", default=None, help="串口号，默认 {}".format(SERIAL_PORT)
+    )
+    return parser
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    main()
+    arguments = build_parser().parse_args()
+    main(arguments.port)
