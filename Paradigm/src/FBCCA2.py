@@ -11,6 +11,10 @@ import math
 from scipy import signal
 from src.paths import resource_path, user_data_dir
 
+# EEG 按伏特输入。1e-16 V^2 对应 0.01 µV RMS，过滤掉数值常量残差，
+# 同时允许真实 EEG 常见的微伏量级信号通过。
+EEG_MIN_VARIANCE_V2 = 1e-16
+
 
 def filterbank(eeg, samp_rate, num_fbs):
     """把 EEG 拆成多个子带（原 src/filterbank.py，唯一调用者就是本模块）。"""
@@ -18,9 +22,11 @@ def filterbank(eeg, samp_rate, num_fbs):
     # 设计陷波滤波器
     f0 = 50
     q = 30
-    high_pass = 90
+    high_pass = 40
     # 目标基频最低为 6 Hz；首子带必须低于该频率，后续子带逐步提高下限。
-    passband = [4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
+    # passband = [4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
+    passband = [4,6.5,7,8]
+
     notch_b, notch_a = signal.iircomb(f0, q, ftype='notch', fs=samp_rate)
     eeg = signal.filtfilt(notch_b, notch_a, eeg)
 
@@ -152,6 +158,8 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
         raise ValueError("EEG 数据必须为非空二维数组，形状为 (通道数, 时间点数)")
     if not np.isfinite(data).all():
         raise ValueError("EEG 数据包含 NaN 或 Inf")
+    if np.any(np.var(data - np.mean(data, axis=1, keepdims=True), axis=1) < EEG_MIN_VARIANCE_V2):
+        raise ValueError("EEG 信号包含方差低于 1e-16 V^2 的常量或退化通道")
     if data.shape[1] < 128:
         raise ValueError("EEG 数据过短，至少需要 128 个采样点")
     if frequencies.ndim != 1 or frequencies.size == 0 or not np.isfinite(frequencies).all():
@@ -202,6 +210,53 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
     return result, float(rho[result])
 
 
+def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
+    """返回 FBCCA 预测索引、融合分数向量和各子带分数矩阵。"""
+    target_fs = 500
+    data = np.asarray(data, dtype=np.float64)
+    frequencies = np.asarray(list_freqs, dtype=np.float64)
+    if data.ndim != 2 or data.shape[0] == 0:
+        raise ValueError("EEG 数据必须为非空二维数组，形状为 (通道数, 时间点数)")
+    if not np.isfinite(data).all():
+        raise ValueError("EEG 数据包含 NaN 或 Inf")
+    if np.any(np.var(data - np.mean(data, axis=1, keepdims=True), axis=1) < EEG_MIN_VARIANCE_V2):
+        raise ValueError("EEG 信号包含方差低于 1e-16 V^2 的常量或退化通道")
+    if data.shape[1] < 128:
+        raise ValueError("EEG 数据过短，至少需要 128 个采样点")
+    if frequencies.ndim != 1 or frequencies.size == 0 or not np.isfinite(frequencies).all():
+        raise ValueError("候选刺激频率必须是非空有限数值序列")
+    if np.any(frequencies <= 0):
+        raise ValueError("候选刺激频率必须大于 0")
+    if not isinstance(num_harms, (int, np.integer)) or num_harms < 1:
+        raise ValueError("谐波数量必须是正整数")
+    if not isinstance(num_fbs, (int, np.integer)) or not 1 <= num_fbs <= 10:
+        raise ValueError("滤波器组数量必须在 1 到 10 之间")
+    if not np.isfinite(org_fs) or org_fs <= 0:
+        raise ValueError("原始采样率必须是正数")
+    if np.max(frequencies) * num_harms >= target_fs / 2:
+        raise ValueError("最高谐波超出目标采样率的奈奎斯特频率")
+    if org_fs != target_fs:
+        data = downsample(data, original_fs=org_fs, target_fs=target_fs)
+    if data.shape[1] < 128:
+        raise ValueError("重采样后的 EEG 数据过短，至少需要 128 个采样点")
+
+    weights = np.asarray([math.pow(i, -1.25) + 0.25 for i in range(1, num_fbs + 1)])
+    references = cca_reference(frequencies, target_fs, data.shape[1], num_harms)
+    subband_scores = np.full((num_fbs, len(frequencies)), np.nan, dtype=np.float64)
+    filtered = filterbank(data, target_fs, num_fbs)
+    for band_index in range(num_fbs):
+        _, scores = my_cca(filtered[band_index], references)
+        subband_scores[band_index] = scores
+    valid = np.isfinite(subband_scores)
+    fused_scores = np.sum(np.where(valid, subband_scores ** 2, 0.0) * weights[:, None], axis=0)
+    fused_scores[np.sum(valid, axis=0) == 0] = np.nan
+    valid_indices = np.flatnonzero(np.isfinite(fused_scores))
+    if valid_indices.size == 0:
+        raise ValueError("所有候选频率的 CCA 计算均失败")
+    result = int(valid_indices[np.argmax(fused_scores[valid_indices])])
+    return result, fused_scores, subband_scores
+
+
 def my_cca(input_x, input_y):
     input_x = np.asarray(input_x, dtype=np.float64)
     input_y = np.asarray(input_y, dtype=np.float64)
@@ -215,6 +270,10 @@ def my_cca(input_x, input_y):
     p = []
     # 先去均值，再用 SVD 截断数值零空间；不显式求逆协方差矩阵。
     x_centered = input_x.T - np.mean(input_x.T, axis=0, keepdims=True)
+    # Constant/near-constant EEG has no usable temporal variance. Filtering can
+    # leave tiny numerical residuals, so reject degenerate input before CCA.
+    if np.any(np.var(x_centered, axis=0) < EEG_MIN_VARIANCE_V2):
+        raise ValueError("EEG 信号包含方差低于 1e-16 V^2 的常量或退化通道")
 
     def orthonormal_basis(matrix):
         u, singular_values, _ = svd(matrix, full_matrices=False)

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """实时 EEG 波形与基础信号质量检查器（串口版）。
 
-帧格式与串口参数由 ``src/eeg_protocol.py`` 统一定义。
+帧格式、串口参数与共享分析由仓库根目录 ``config.py`` / ``core.py`` 统一定义。
 按实际设备修改下方配置。绝对幅值/削顶阈值需结合设备量程校准后再启用。
 
 用法：
@@ -13,9 +13,7 @@ import argparse
 import logging
 import csv
 import sys
-import threading
 import time
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -24,263 +22,90 @@ from matplotlib.animation import FuncAnimation
 from matplotlib import font_manager
 from matplotlib.widgets import Button
 import numpy as np
-import serial
-from scipy import signal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.eeg_protocol import (  # noqa: E402  (需先完成 sys.path 注入)
-    BAUD_RATE,
-    CHANNEL_COUNT,
-    DEFAULT_PORT,
-    SAMPLE_RATE,
-    FrameDecoder,
+from config import (
+    ALPHA_RECORD_DIRECTORY, ALPHA_RECORD_FILE_PREFIX, ALPHA_RECORD_SECONDS,
+    ALPHA_UPDATE_SECONDS, ALPHA_WINDOW_SECONDS,
+    ANIMATION_INTERVAL_MS, BROADBAND_HIGH_HZ, BROADBAND_LOW_HZ,
+    CHANNEL_COUNT, CHANNEL_NAMES, DEFAULT_PORT, OCCIPITAL_CHANNELS,
+    CMD_CONTINUOUS, CMD_IMPEDANCE, CMD_SELFTEST,
+    DISPLAY_SCALE, DISPLAY_UNIT, FILTER_HIGH_HZ, FILTER_LOW_HZ,
+    FIXED_Y_LIMIT_UV, IMPEDANCE_WINDOW_SECONDS, SAMPLE_RATE, WINDOW_SECONDS,
+    WAVEFORM_HOTKEY_AUTO_SCALE, WAVEFORM_HOTKEY_EYES_CLOSED,
+    WAVEFORM_HOTKEY_EYES_OPEN, WAVEFORM_HOTKEY_FIXED_SCALE,
+    WAVEFORM_HOTKEY_IMPEDANCE, WAVEFORM_HOTKEY_NORMAL,
+    WAVEFORM_HOTKEY_SELFTEST, WAVEFORM_BUTTON_X_POSITIONS,
+)
+from core import (
+    SerialEEGReader, alpha_band_power, channel_quality,
+    estimate_lead_impedance_kohm,
 )
 
+class AlphaRecorder:
+    """保存睁闭眼 α 功率样本、标记和汇总 CSV。"""
 
-# -------------------- 设备配置 --------------------
-SERIAL_PORT = DEFAULT_PORT
-# 按下位机 CH1→CH8 的实际接线顺序。
-CHANNEL_NAMES = ["T5", "P3", "Pz", "P4", "T6", "O1", "Oz", "O2"]
-# 通道索引从 0 开始；对应 CH6、CH7、CH8。
-OCCIPITAL_CHANNELS = {"O1": 5, "Oz": 6, "O2": 7}
+    FIELDS = ["record_type", "elapsed_seconds", "eye_state", "channel",
+              "alpha_power_uV2", "epochs"]
 
-# -------------------- 显示与质量判断配置 --------------------
-WINDOW_SECONDS = 10
-ANIMATION_INTERVAL_MS = 5  # 目标约 200 FPS；实际帧率取决于绘图性能
-FILTER_LOW_HZ = 4.0
-FILTER_HIGH_HZ = 20.0
-BROADBAND_LOW_HZ = 1.0
-BROADBAND_HIGH_HZ = 40.0
-
-# 当前 ADS1299 固件以伏特输出，界面换算为微伏显示。
-DISPLAY_SCALE = 1e6
-DISPLAY_UNIT = "µV"
-FIXED_Y_LIMIT_UV = 30  # 固定量程模式的纵轴半幅，单位 µV
-# 确认设备量程/电极条件后填写；单位为 µV。默认不误判未知情况。
-MIN_PEAK_TO_PEAK = None  # 低于此峰峰值时提示“幅值偏低”
-MAX_PEAK_TO_PEAK = None  # 高于此峰峰值时提示“幅值偏高/可能饱和”
-CLIP_LEVEL = None         # 已知 ADC 削顶值时填写绝对阈值
-CLIP_RATIO_LIMIT = 0.01   # 超过此比例的样本触及 CLIP_LEVEL 时提示削顶
-ALPHA_LOW_HZ = 8.0
-ALPHA_HIGH_HZ = 13.0
-ALPHA_WINDOW_SECONDS = 2.0
-ALPHA_UPDATE_SECONDS = 0.5
-ALPHA_RECORD_SECONDS = 1.0
-# 对应 v2.ino 的 startImpedanceMeasurementMode(): LOFF=0x06,
-# LOFF_SENSP=0xFF, LOFF_SENSN=0x00。实际为 24 nA、31.2 Hz。
-LEADOFF_FREQUENCY_HZ = 31.2
-LEADOFF_CURRENT_PEAK_A = 24e-9
-IMPEDANCE_WINDOW_SECONDS = 4.0
-IMPEDANCE_FILTER_LOW_HZ = 1.0
-IMPEDANCE_FILTER_HIGH_HZ = 40.0
-
-
-class SerialEEGReader(threading.Thread):
-    """后台接收并解析串口数据，绘图线程只读取线程安全快照。"""
-
-    def __init__(self, port):
-        super().__init__(name="SerialEEGReader", daemon=True)
-        self.port = port
-        self.stop_event = threading.Event()
-        self.lock = threading.Lock()
-        self.write_lock = threading.Lock()
-        self.window_size = max(2, int(SAMPLE_RATE * WINDOW_SECONDS))
-        self.channels = [deque(maxlen=self.window_size) for _ in range(CHANNEL_COUNT)]
-        self.filtered_channels = [deque(maxlen=self.window_size) for _ in range(CHANNEL_COUNT)]
-        self.filters = {
-            "normal": signal.butter(
-                4, [FILTER_LOW_HZ, FILTER_HIGH_HZ], btype="bandpass",
-                fs=SAMPLE_RATE, output="sos",
-            ),
-            "impedance": signal.butter(
-                4, [IMPEDANCE_FILTER_LOW_HZ, IMPEDANCE_FILTER_HIGH_HZ], btype="bandpass",
-                fs=SAMPLE_RATE, output="sos",
-            ),
-            "selftest": signal.butter(
-                4, [BROADBAND_LOW_HZ, BROADBAND_HIGH_HZ], btype="bandpass",
-                fs=SAMPLE_RATE, output="sos",
-            ),
+    def __init__(self, output_dir, channel_names):
+        self.output_dir = Path(output_dir)
+        self.channel_names = channel_names
+        self.output_path = self.output_dir / "{}_{}.csv".format(
+            ALPHA_RECORD_FILE_PREFIX,
+            datetime.now().strftime("%Y%m%d_%H%M%S")
+        )
+        self.records = []
+        self.state_samples = {
+            "睁眼": [[] for _ in channel_names],
+            "闭眼": [[] for _ in channel_names],
         }
-        self.filter_mode = "normal"
-        self.filter_state = [None] * CHANNEL_COUNT
-        self.status = "正在打开串口 {}…".format(port)
-        self.valid_frames = 0
-        self.tail_errors = 0
-        self.invalid_float_frames = 0
-        self.serial_port = None
-        self.started_at = None
-        self.decoder = FrameDecoder()
 
-    def stop(self):
-        self.stop_event.set()
+    def mark_state(self, elapsed, state):
+        self.records.append({
+            "record_type": "marker", "elapsed_seconds": round(elapsed, 3),
+            "eye_state": state, "channel": "",
+            "alpha_power_uV2": "", "epochs": "",
+        })
 
-    def send_command(self, command):
-        """向下位机发送单字节模式命令。"""
-        with self.write_lock:
-            port = self.serial_port
-            if port is None or not port.is_open:
-                return False
-            try:
-                port.write(command)
-                port.flush()
-                return True
-            except (serial.SerialException, OSError):
-                logging.exception("发送下位机命令失败")
-                return False
+    def mark_mode(self, elapsed, label):
+        self.records.append({
+            "record_type": "mode", "elapsed_seconds": round(elapsed, 3),
+            "eye_state": "", "channel": label,
+            "alpha_power_uV2": "", "epochs": "",
+        })
 
-    def set_filter_mode(self, mode):
-        """切换连续滤波器并重置各通道的滤波状态。"""
-        if mode not in self.filters:
-            raise ValueError("未知滤波模式：{}".format(mode))
-        with self.lock:
-            self.filter_mode = mode
-            self.filter_state = [None] * CHANNEL_COUNT
-            self.filtered_channels = [deque(maxlen=self.window_size) for _ in range(CHANNEL_COUNT)]
+    def record_alpha(self, elapsed, state, powers):
+        for index, power in enumerate(powers):
+            self.state_samples[state][index].append(power)
+            self.records.append({
+                "record_type": "alpha", "elapsed_seconds": elapsed,
+                "eye_state": state, "channel": self.channel_names[index],
+                "alpha_power_uV2": power, "epochs": 1,
+            })
 
-    def sample_time(self):
-        """返回与采样缓冲时间轴一致的时间（秒）。"""
-        with self.lock:
-            return self.valid_frames / SAMPLE_RATE
-
-    def snapshot(self):
-        with self.lock:
-            data = [np.asarray(ch, dtype=np.float64) for ch in self.channels]
-            filtered = [np.asarray(ch, dtype=np.float64) for ch in self.filtered_channels]
-            counts = (self.valid_frames, self.tail_errors, self.invalid_float_frames)
-            status = self.status
-            started_at = self.started_at
-        return data, filtered, status, counts, started_at
-
-    def run(self):
-        try:
-            self.serial_port = serial.Serial(self.port, baudrate=BAUD_RATE, timeout=0.05)
-            with self.lock:
-                self.status = "已连接 {}，等待数据".format(self.port)
-
-            while not self.stop_event.is_set():
-                waiting = self.serial_port.in_waiting
-                chunk = self.serial_port.read(min(waiting, 4096) if waiting else 1)
-                if chunk:
-                    self._consume(chunk)
-        except (serial.SerialException, OSError) as error:
-            with self.lock:
-                self.status = "串口连接/读取失败：{}".format(error)
-            logging.exception("串口连接或读取失败")
-        except Exception as error:
-            with self.lock:
-                self.status = "接收线程异常：{}".format(error)
-            logging.exception("EEG 数据接收线程异常")
-        finally:
-            if self.serial_port is not None:
-                try:
-                    if self.serial_port.is_open:
-                        self.serial_port.close()
-                except (serial.SerialException, OSError):
-                    logging.exception("关闭串口失败")
-
-    def _consume(self, chunk):
-        """把新到的字节交给协议解码器，并更新滤波缓存与统计。"""
-        frames = self.decoder.feed(chunk)
-        with self.lock:
-            sos = self.filters[self.filter_mode]
-            for values in frames:
-                for index, (channel, filtered_channel, value) in enumerate(
-                        zip(self.channels, self.filtered_channels, values)):
-                    channel.append(value)
-                    value_uv = value * DISPLAY_SCALE
-                    zi = self.filter_state[index]
-                    if zi is None:
-                        zi = signal.sosfilt_zi(sos) * value_uv
-                    filtered_value, self.filter_state[index] = signal.sosfilt(
-                        sos, [value_uv], zi=zi
-                    )
-                    filtered_channel.append(filtered_value[0])
-                self.valid_frames += 1
-            # 包尾错误 / 非有限值计数由解码器累计，这里滚动同步。
-            self.tail_errors = self.decoder.tail_errors
-            self.invalid_float_frames = self.decoder.nan_inf_frames
-            if frames:
-                self.status = "已连接 {}，正在接收".format(self.port)
-                if self.started_at is None:
-                    self.started_at = time.monotonic()
-
-
-def channel_quality(values):
-    """返回可解释的通道提示与基本指标；绝对量程规则由配置决定。"""
-    if values.size < max(10, SAMPLE_RATE // 2):
-        return "等待数据", None
-
-    peak_to_peak = float(np.ptp(values))
-    rms = float(np.sqrt(np.mean(np.square(values - np.mean(values)))))
-    # 检测完全不变或仅有浮点舍入级变化的平线，不依赖信号的物理单位。
-    numerical_floor = max(float(np.max(np.abs(values))) * 1e-12, 1e-15)
-    reasons = []
-    if peak_to_peak <= numerical_floor:
-        reasons.append("平线")
-    if MIN_PEAK_TO_PEAK is not None and peak_to_peak < MIN_PEAK_TO_PEAK:
-        reasons.append("幅值偏低")
-    if MAX_PEAK_TO_PEAK is not None and peak_to_peak > MAX_PEAK_TO_PEAK:
-        reasons.append("幅值偏高")
-    if CLIP_LEVEL is not None:
-        clip_ratio = float(np.mean(np.abs(values) >= CLIP_LEVEL))
-        if clip_ratio >= CLIP_RATIO_LIMIT:
-            reasons.append("疑似削顶")
-
-    thresholds_configured = any(value is not None for value in (
-        MIN_PEAK_TO_PEAK, MAX_PEAK_TO_PEAK, CLIP_LEVEL
-    ))
-    label = "异常" if "平线" in reasons or "疑似削顶" in reasons else (
-        "可疑" if reasons else "待判定" if not thresholds_configured else "正常"
-    )
-    return label + ("：" + "、".join(reasons) if reasons else ""), {
-        "p2p": peak_to_peak,
-        "rms": rms,
-    }
-
-
-def alpha_band_power(values_uv):
-    """Welch PSD 积分得到 8–13 Hz 绝对功率，单位 µV²。"""
-    minimum_samples = int(ALPHA_WINDOW_SECONDS * SAMPLE_RATE)
-    if values_uv.size < minimum_samples:
-        return None
-    nperseg = min(minimum_samples, values_uv.size)
-    frequencies, psd = signal.welch(
-        values_uv[-nperseg:], fs=SAMPLE_RATE, window="hann",
-        nperseg=nperseg, noverlap=nperseg // 2, detrend="constant",
-        scaling="density",
-    )
-    band = (frequencies >= ALPHA_LOW_HZ) & (frequencies <= ALPHA_HIGH_HZ)
-    if np.count_nonzero(band) < 2:
-        return None
-    band_frequencies = frequencies[band]
-    band_psd = psd[band]
-    # 手工梯形积分，兼容 NumPy 1.x 和 2.x。
-    return float(np.sum((band_psd[:-1] + band_psd[1:]) * np.diff(band_frequencies) * 0.5))
-
-
-def estimate_lead_impedance_kohm(values_uv):
-    """锁相拟合 31.2 Hz 响应并按 LOFF 交流激励估算通道回路阻抗。"""
-    n_samples = int(IMPEDANCE_WINDOW_SECONDS * SAMPLE_RATE)
-    if values_uv.size < n_samples:
-        return None
-    segment = values_uv[-n_samples:]
-    time_axis = np.arange(n_samples, dtype=np.float64) / SAMPLE_RATE
-    phase = 2.0 * np.pi * LEADOFF_FREQUENCY_HZ * time_axis
-    design = np.column_stack((
-        np.sin(phase), np.cos(phase), np.ones(n_samples), time_axis - time_axis.mean()
-    ))
-    coefficients, _, _, _ = np.linalg.lstsq(design, segment, rcond=None)
-    voltage_rms_v = np.hypot(coefficients[0], coefficients[1]) / np.sqrt(2.0) * 1e-6
-    # LOFF 交流激励在 source/sink 间切换，方波基频的 RMS 为 2√2/π × 峰值电流。
-    fundamental_current_rms_a = (2.0 * np.sqrt(2.0) / np.pi) * LEADOFF_CURRENT_PEAK_A
-    return float(voltage_rms_v / fundamental_current_rms_a / 1e3)
-
+    def save(self):
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        export_rows = list(self.records)
+        for state, channels in self.state_samples.items():
+            for index, values in enumerate(channels):
+                if values:
+                    export_rows.append({
+                        "record_type": "summary", "elapsed_seconds": "",
+                        "eye_state": state, "channel": self.channel_names[index],
+                        "alpha_power_uV2": float(np.mean(values)),
+                        "epochs": len(values),
+                    })
+        with self.output_path.open("w", newline="", encoding="utf-8-sig") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=self.FIELDS)
+            writer.writeheader()
+            writer.writerows(export_rows)
+        return self.output_path
 
 def main(port=None):
-    window_size = max(2, int(SAMPLE_RATE * WINDOW_SECONDS))
     channel_names = [
         CHANNEL_NAMES[index] if index < len(CHANNEL_NAMES) else "CH{}".format(index + 1)
         for index in range(CHANNEL_COUNT)
@@ -298,20 +123,12 @@ def main(port=None):
     last_record_time = 0.0
     alpha_powers = [None] * CHANNEL_COUNT
     impedance_kohm = [None] * CHANNEL_COUNT
-    state_samples = {
-        "睁眼": [[] for _ in range(CHANNEL_COUNT)],
-        "闭眼": [[] for _ in range(CHANNEL_COUNT)],
-    }
     closed_spans = []
     active_closed_span = None
-    records = []
-    saved_message = ""
-    output_dir = PROJECT_ROOT / "data_save"
-    output_path = output_dir / "alpha_comparison_{}.csv".format(
-        datetime.now().strftime("%Y%m%d_%H%M%S")
-    )
+    output_dir = PROJECT_ROOT / ALPHA_RECORD_DIRECTORY
+    recorder = AlphaRecorder(output_dir, channel_names)
     eye_buttons = {}
-    reader = SerialEEGReader(port or SERIAL_PORT)
+    reader = SerialEEGReader(port or DEFAULT_PORT)
 
     plt.style.use("dark_background")
     # Windows 常见中文字体优先；不存在的字体会自动跳过，避免标题和状态栏显示方框。
@@ -330,7 +147,7 @@ def main(port=None):
     ))
     status_text = fig.text(0.01, 0.105, "初始化中…", fontsize=9)
     comparison_text = fig.text(0.01, 0.075, "α 功率比较：等待睁眼/闭眼记录", fontsize=7)
-    record_text = fig.text(0.01, 0.045, "记录文件：关闭窗口时自动保存", fontsize=8)
+    record_text = fig.text(0.01, 0.045, "关闭窗口时自动保存 α 记录", fontsize=8)
     lines = []
     info_texts = []
     occipital_indices = {
@@ -358,28 +175,6 @@ def main(port=None):
         ax.grid(True, alpha=0.22)
         ax.set_xlim(0, min(1.0, WINDOW_SECONDS))
     axes[-1].set_xlabel("时间（秒）；幅值单位：{}".format(DISPLAY_UNIT))
-
-    def save_records():
-        output_dir.mkdir(parents=True, exist_ok=True)
-        export_rows = list(records)
-        for state, channels in state_samples.items():
-            for channel_index, values in enumerate(channels):
-                if values:
-                    export_rows.append({
-                        "record_type": "summary",
-                        "elapsed_seconds": "",
-                        "eye_state": state,
-                        "channel": channel_names[channel_index],
-                        "alpha_power_uV2": float(np.mean(values)),
-                        "epochs": len(values),
-                    })
-        with output_path.open("w", newline="", encoding="utf-8-sig") as csv_file:
-            fields = ["record_type", "elapsed_seconds", "eye_state", "channel",
-                      "alpha_power_uV2", "epochs"]
-            writer = csv.DictWriter(csv_file, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(export_rows)
-        return output_path
 
     def resize_closed_patch(patch, start, end):
         """更新闭眼阴影；Matplotlib 不同版本的 axvspan 返回类型不同。"""
@@ -414,14 +209,8 @@ def main(port=None):
                 "patches": patches,
             }
             closed_spans.append(active_closed_span)
-        records.append({
-            "record_type": "marker",
-            "elapsed_seconds": round(sample_time, 3),
-            "eye_state": eye_state or "停止记录",
-            "channel": "",
-            "alpha_power_uV2": "",
-            "epochs": "",
-        })
+        if eye_state is not None:
+            recorder.mark_state(sample_time, eye_state)
         for state, button in eye_buttons.items():
             is_active = state == new_state
             button.label.set_text("{} ({}){}".format(
@@ -438,7 +227,10 @@ def main(port=None):
             mode_error = "串口未就绪，模式命令未发送"
             return
         device_mode = label
-        device_mode_key = {b"1": "normal", b"2": "impedance", b"3": "selftest"}[command]
+        device_mode_key = {
+            CMD_CONTINUOUS: "normal", CMD_IMPEDANCE: "impedance",
+            CMD_SELFTEST: "selftest",
+        }[command]
         reader.set_filter_mode(device_mode_key)
         mode_started_at = time.monotonic()
         impedance_kohm = [None] * CHANNEL_COUNT
@@ -446,14 +238,7 @@ def main(port=None):
         mode_error = ""
         # 下位机自检输出不是电极 EEG，停止当前睁闭眼记录并写入模式标记。
         set_eye_state(None)
-        records.append({
-            "record_type": "mode",
-            "elapsed_seconds": round(reader.sample_time(), 3),
-            "eye_state": "",
-            "channel": label,
-            "alpha_power_uV2": "",
-            "epochs": "",
-        })
+        recorder.mark_mode(reader.sample_time(), label)
 
     def update(_frame_number):
         nonlocal last_power_update, last_record_time, alpha_powers, impedance_kohm
@@ -499,16 +284,7 @@ def main(port=None):
                 and now - last_record_time >= ALPHA_RECORD_SECONDS
                 and all(power is not None for power in alpha_powers)):
             elapsed_app = round(data_time, 3)
-            for channel_index, power in enumerate(alpha_powers):
-                state_samples[eye_state][channel_index].append(power)
-                records.append({
-                    "record_type": "alpha",
-                    "elapsed_seconds": elapsed_app,
-                    "eye_state": eye_state,
-                    "channel": channel_names[channel_index],
-                    "alpha_power_uV2": power,
-                    "epochs": 1,
-                })
+            recorder.record_alpha(elapsed_app, eye_state, alpha_powers)
             last_record_time = now
 
         for index, (ax, line, info, values, display_values) in enumerate(
@@ -556,10 +332,14 @@ def main(port=None):
             eye_state_label = eye_state + "记录中"
         status_text.set_text(
             "{} | {} | 有效帧 {} | 接收速率 {:.1f}/{:.0f} Hz | 包尾错误 {} | NaN/Inf {} | "
-            "模式：{}{} | 眼状态：{} | N 正常 / T 自检 / I 阻抗 / O 睁眼 / C 闭眼 / Space 停止 / A 自动 / M 固定 ±{} {}".format(
+            "模式：{}{} | 眼状态：{} | {} 正常 / {} 自检 / {} 阻抗 / {} 睁眼 / {} 闭眼 / {} 自动 / {} 固定 ±{} {}".format(
                 status, view, valid_frames, measured_rate, SAMPLE_RATE,
                 tail_errors, invalid_float_frames, device_mode,
                 "（" + mode_error + "）" if mode_error else "", eye_state_label,
+                WAVEFORM_HOTKEY_NORMAL.upper(), WAVEFORM_HOTKEY_SELFTEST.upper(),
+                WAVEFORM_HOTKEY_IMPEDANCE.upper(), WAVEFORM_HOTKEY_EYES_OPEN.upper(),
+                WAVEFORM_HOTKEY_EYES_CLOSED.upper(), WAVEFORM_HOTKEY_AUTO_SCALE.upper(),
+                WAVEFORM_HOTKEY_FIXED_SCALE.upper(),
                 FIXED_Y_LIMIT_UV, DISPLAY_UNIT,
             )
         )
@@ -568,15 +348,15 @@ def main(port=None):
             if channel_index is None or not (0 <= int(channel_index) < CHANNEL_COUNT):
                 continue
             channel_index = int(channel_index)
-            open_values = state_samples["睁眼"][channel_index]
-            closed_values = state_samples["闭眼"][channel_index]
+            open_values = recorder.state_samples["睁眼"][channel_index]
+            closed_values = recorder.state_samples["闭眼"][channel_index]
             open_mean = "{:.3g}".format(float(np.mean(open_values))) if open_values else "—"
             closed_mean = "{:.3g}".format(float(np.mean(closed_values))) if closed_values else "—"
             comparison_parts.append("{} 睁 {}/闭 {}".format(name, open_mean, closed_mean))
         comparison_text.set_text("α 平均功率 µV²（睁眼/闭眼）：" +
                                  (" | ".join(comparison_parts) if comparison_parts else "先配置 O1/Oz/O2 对应通道"))
-        record_text.set_text("记录文件：{}{}".format(
-            output_path.name, " | 已保存" if saved_message else " | 关闭窗口自动保存"
+        record_text.set_text("α 记录：{}（关闭窗口自动保存）".format(
+            recorder.output_path.name
         ))
         return lines + info_texts + [status_text]
 
@@ -591,53 +371,43 @@ def main(port=None):
         set_eye_state("闭眼")
 
     def set_normal_mode(_event=None):
-        change_device_mode(b"1", "正常采集命令已发送")
+        change_device_mode(CMD_CONTINUOUS, "正常采集命令已发送")
 
     def set_self_test_mode(_event=None):
-        change_device_mode(b"3", "自检命令已发送（下位机无确认帧）")
+        change_device_mode(CMD_SELFTEST, "自检命令已发送（下位机无确认帧）")
 
     def set_impedance_mode(_event=None):
-        change_device_mode(b"2", "阻抗估算（LOFF 24 nA / 31.2 Hz）")
-
-    def stop_recording(_event=None):
-        set_eye_state(None)
-
-    def save_now(_event=None):
-        nonlocal saved_message
-        saved_message = str(save_records())
+        change_device_mode(CMD_IMPEDANCE, "阻抗估算（LOFF 24 nA / 31.2 Hz）")
 
     def on_key(event):
-        nonlocal auto_scale, saved_message
-        if event.key and event.key.lower() == "a":
-            auto_scale = not auto_scale
-        elif event.key and event.key.lower() == "m":
+        nonlocal auto_scale
+        if not event.key:
+            return
+        key = event.key.lower()
+        if key == WAVEFORM_HOTKEY_AUTO_SCALE:
+            auto_scale = True
+        elif key == WAVEFORM_HOTKEY_FIXED_SCALE:
             auto_scale = False
-        elif event.key and event.key.lower() == "o":
+        elif key == WAVEFORM_HOTKEY_EYES_OPEN:
             mark_open()
-        elif event.key and event.key.lower() == "c":
+        elif key == WAVEFORM_HOTKEY_EYES_CLOSED:
             mark_closed()
-        elif event.key in ("space", " "):
-            stop_recording()
-        elif event.key and event.key.lower() == "s":
-            save_now()
-        elif event.key and event.key.lower() == "n":
+        elif key == WAVEFORM_HOTKEY_NORMAL:
             set_normal_mode()
-        elif event.key and event.key.lower() == "t":
+        elif key == WAVEFORM_HOTKEY_SELFTEST:
             set_self_test_mode()
-        elif event.key and event.key.lower() == "i":
+        elif key == WAVEFORM_HOTKEY_IMPEDANCE:
             set_impedance_mode()
 
     button_specs = [
-        ("正常采集 (N)", set_normal_mode, 0.04),
-        ("内部自检 (T)", set_self_test_mode, 0.16),
-        ("阻抗测量 (I)", set_impedance_mode, 0.28),
-        ("睁眼 (O)", mark_open, 0.40),
-        ("闭眼 (C)", mark_closed, 0.52),
-        ("停止 (Space)", stop_recording, 0.64),
-        ("保存 (S)", save_now, 0.76),
+        ("正常采集 ({})".format(WAVEFORM_HOTKEY_NORMAL.upper()), set_normal_mode),
+        ("内部自检 ({})".format(WAVEFORM_HOTKEY_SELFTEST.upper()), set_self_test_mode),
+        ("阻抗测量 ({})".format(WAVEFORM_HOTKEY_IMPEDANCE.upper()), set_impedance_mode),
+        ("睁眼 ({})".format(WAVEFORM_HOTKEY_EYES_OPEN.upper()), mark_open),
+        ("闭眼 ({})".format(WAVEFORM_HOTKEY_EYES_CLOSED.upper()), mark_closed),
     ]
     buttons = []
-    for label, callback, x_pos in button_specs:
+    for (label, callback), x_pos in zip(button_specs, WAVEFORM_BUTTON_X_POSITIONS):
         button_ax = fig.add_axes([x_pos, 0.025, 0.12, 0.035])
         button = Button(button_ax, label)
         button.on_clicked(callback)
@@ -662,8 +432,8 @@ def main(port=None):
         if reader.is_alive():
             reader.join(timeout=1.0)
         try:
-            saved_path = save_records()
-            logging.info("α 功率记录已保存：%s", saved_path)
+            output_path = recorder.save()
+            logging.info("α 功率记录已保存：%s", output_path)
         except OSError:
             logging.exception("保存 α 功率记录失败")
         _ = animation
@@ -673,7 +443,7 @@ def main(port=None):
 def build_parser():
     parser = argparse.ArgumentParser(description="YuEEG 实时波形查看")
     parser.add_argument(
-        "--port", default=None, help="串口号，默认 {}".format(SERIAL_PORT)
+        "--port", default=None, help="串口号，默认 {}".format(DEFAULT_PORT)
     )
     return parser
 

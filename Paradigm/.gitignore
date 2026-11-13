@@ -1,0 +1,4 @@
+# SVM EEG 样本由本机实验产生，不提交到版本库。
+data_save/ssvep_training_data.npz
+data_save/ssvep_holdout_data.npz
+data_save/ssvep_fbcca_svm.joblib

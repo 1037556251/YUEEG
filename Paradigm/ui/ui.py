@@ -1,7 +1,7 @@
 
 """SSVEP 检测界面：4 个刺激目标 + 识别结果（频率 / 分数）。
 
-只负责搭控件，闪烁与识别逻辑在 ssvep_paradigm.SSVEPApp。
+只负责搭控件，闪烁与识别逻辑在 ssvep.SSVEPApp。
 """
 
 import serial.tools.list_ports
@@ -101,26 +101,63 @@ def initUI(self, with_monitor=False):
         "QPushButton:disabled {{ background: #3A424E; color: #8A94A2; }}".format(ACCENT)
     )
 
+    self.buttonImpedance = QPushButton("观察阻抗")
+    self.buttonImpedance.setCursor(Qt.PointingHandCursor)
+    self.buttonImpedance.setStyleSheet(
+        "QPushButton {{ background: {}; color: #0B0E11; font-weight: bold; "
+        "border: none; border-radius: 10px; padding: 10px 14px; font-size: 14px; }}".format(ACCENT)
+    )
+
+    self.buttonMode = QPushButton("识别模式：FBCCA MAX")
+    self.buttonMode.setCheckable(True)
+    self.buttonMode.setCursor(Qt.PointingHandCursor)
+    self.buttonMode.setStyleSheet(
+        "QPushButton {{ background: {}; border: 1px solid #2A313B; "
+        "border-radius: 8px; padding: 8px 10px; }}"
+        "QPushButton:checked {{ background: #E8B04B; color: #101317; }}".format(PANEL)
+    )
+
+    self.buttonTraining = QPushButton("训练采集：关闭")
+    self.buttonTraining.setCheckable(True)
+    self.buttonTraining.setCursor(Qt.PointingHandCursor)
+    self.comboTrainingTarget = QComboBox()
+    for target_index, target_frequency in enumerate(self.target_frequencies()):
+        self.comboTrainingTarget.addItem(
+            "注视 F{} ({:.2f} Hz)".format(target_index + 1, target_frequency),
+            target_index,
+        )
+    self.comboTrainingTarget.setEnabled(False)
+    self.comboTrainingSplit = QComboBox()
+    self.comboTrainingSplit.addItem("训练集", "train")
+    self.comboTrainingSplit.addItem("留出测试集", "holdout")
+    self.comboTrainingSplit.setEnabled(False)
+
     top.addWidget(self.comboPort)
     top.addWidget(self.btnRefresh)
     top.addWidget(self.labelStatus, 1)
+    top.addWidget(self.buttonMode)
+    top.addWidget(self.comboTrainingTarget)
+    top.addWidget(self.comboTrainingSplit)
+    top.addWidget(self.buttonTraining)
+    top.addWidget(self.buttonImpedance)
     top.addWidget(self.buttonAbove)
     root.addLayout(top)
 
     # ---------- 中部：4 个刺激目标 ----------
     stimulus_area = QWidget(self)
-    grid = QGridLayout(stimulus_area) if with_monitor else QGridLayout()
+    grid = QGridLayout(stimulus_area)
     grid.setContentsMargins(10, 8, 10, 8)
-    grid.setHorizontalSpacing(26 if with_monitor else 18)
-    grid.setVerticalSpacing(22 if with_monitor else 18)
+    grid.setHorizontalSpacing(26 if with_monitor else 36)
+    grid.setVerticalSpacing(22 if with_monitor else 36)
+    # 两种模式都把刺激位放在显示区域四角，中央保留间隔。
+    grid.setColumnStretch(0, 1)
+    grid.setColumnStretch(1, 1)
+    grid.setColumnStretch(2, 1)
+    grid.setRowStretch(0, 1)
+    grid.setRowStretch(1, 1)
+    grid.setRowStretch(2, 1)
     if with_monitor:
         # 四个刺激位于整个主显示区四角；EEG 监视器位于中心。
-        grid.setColumnStretch(0, 2)
-        grid.setColumnStretch(1, 4)
-        grid.setColumnStretch(2, 2)
-        grid.setRowStretch(0, 1)
-        grid.setRowStretch(1, 4)
-        grid.setRowStretch(2, 1)
         self._monitor_container = QWidget(stimulus_area)
         self._monitor_container.setMinimumSize(500, 205)
         grid.addWidget(self._monitor_container, 1, 1)
@@ -132,22 +169,14 @@ def initUI(self, with_monitor=False):
         font = QFont("微软雅黑", 20)
         font.setBold(True)
         button.setFont(font)
-        button.setMinimumHeight(112 if with_monitor else 110)
-        if with_monitor:
-            # 固定在角落单元格中，约为此前铺满单元格时的一半尺寸。
-            button.setFixedSize(180, 90)
+        # 固定按钮尺寸，在屏幕四角之间留出明显间隔。
+        button.setFixedSize(180, 90)
         button.setFocusPolicy(Qt.NoFocus)
         self.buttons.append(button)
-        if with_monitor:
-            corner_positions = ((0, 0), (0, 2), (2, 0), (2, 2))
-            grid.addWidget(button, *corner_positions[index])
-        else:
-            grid.addWidget(button, index, 0)
+        corner_positions = ((0, 0), (0, 2), (2, 0), (2, 2))
+        grid.addWidget(button, *corner_positions[index])
 
-    if with_monitor:
-        root.addWidget(stimulus_area, 1)
-    else:
-        root.addLayout(grid, 1)
+    root.addWidget(stimulus_area, 1)
 
     # ---------- 底部：识别结果 ----------
     result_panel = QWidget()
@@ -169,6 +198,10 @@ def initUI(self, with_monitor=False):
     self.labelScore = QLabel("等待采集")
     self.labelScore.setStyleSheet("color: #C9D3E0; font-size: 16px;")
 
+    self.labelImpedance = QLabel("阻抗观察：未开启")
+    self.labelImpedance.setWordWrap(True)
+    self.labelImpedance.setStyleSheet("color: #4CC2C4; font-size: 14px;")
+
     self.labelHistory = QLabel("历史：—")
     self.labelHistory.setWordWrap(True)
     self.labelHistory.setStyleSheet("color: #7F8B9C; font-size: 12px;")
@@ -176,6 +209,7 @@ def initUI(self, with_monitor=False):
     result_layout.addWidget(caption)
     result_layout.addWidget(self.labelFreq)
     result_layout.addWidget(self.labelScore)
+    result_layout.addWidget(self.labelImpedance)
     result_layout.addWidget(self.labelHistory)
     root.addWidget(result_panel)
 
