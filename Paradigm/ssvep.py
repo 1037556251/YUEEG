@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
-"""纯 SSVEP 检测：4 个刺激目标，识别后显示频率与相关系数。
+"""SSVEP 检测与钢琴块实验：原版钢琴窗口 + EEG 控制台。
 
-界面：4 个闪烁方块（显示刷新率由配置指定）+ 串口选择 + 结果面板。
-流程：点“开始” → 等待数据预热 → 闪烁 4 秒 → 取本轮 EEG 段做 FBCCA
-      → 高亮命中的目标，显示频率和分数。
-没有拼音输入、词库、语音朗读等逻辑。
+标准模式提供四个闪烁目标；钢琴模式保留 piano_ssvep 的原始界面，
+并额外运行 PyQt EEG 控制台，把曲谱根音识别结果送入和弦判定。
 """
 
 import argparse
@@ -13,6 +11,7 @@ import math
 import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import serial
@@ -32,9 +31,22 @@ from config import (
     SSVEP_TARGET_FREQUENCIES_HZ, SSVEP_TAIL_SECONDS,
     SSVEP_TRIAL_DURATION_SECONDS, SSVEP_UPDATE_INTERVAL_MS,
     SSVEP_USE_SQUARE_WAVE, SSVEP_WARMUP_TIMEOUT_SECONDS,
+    STIMULUS_PARADIGM, NEWTON_RING_RM, NEWTON_RING_GRID_STEP,
+    NEWTON_RING_C, NEWTON_RING_CONTRAST, NEWTON_RING_RADIUS_FRACTION,
+    NEWTON_RING_PHASE_OFFSET, NEWTON_RING_REFRESH_RATE_HZ,
+    PIANO_SSVEP_TARGET_FREQUENCIES_HZ, PIANO_DISPLAY_REFRESH_RATE_HZ,
+    PIANO_BETA_WINDOW_SECONDS, PIANO_BETA_UPDATE_INTERVAL_SECONDS,
+    PIANO_BETA_CONFIRMATIONS, PIANO_BETA_REFRACTORY_SECONDS,
+    PIANO_BETA_AUDIO_DELAY_SECONDS,
+    PIANO_COMPARE_WINDOW_SECONDS, PIANO_COMPARE_UPDATE_INTERVAL_SECONDS,
+    PIANO_COMPARE_CAPTURE_INTERVAL_MS, PIANO_COMPARE_DATA_DIRECTORY,
+    PIANO_COMPARE_LATENCY_SECONDS, PIANO_COMPARE_TIME_WINDOWS_SECONDS,
+    PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
     LEADOFF_CURRENT_PEAK_A, IMPEDANCE_ACTIVE_CHANNEL_INDICES,
 )
 from ui.ui import initUI, refresh_serial_ports
+from stimulus_backend import FlickerBlockBackend, NewtonRingBackend
+from piano_compare_data import PianoCompareRecorder
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,6 +71,9 @@ class SerialThread(QtCore.QThread):
         # 写线程只更新一个采样槽，读取线程在锁内复制快照后即可独立处理。
         self._buffer_lock = threading.Lock()
         self._data_ring = np.zeros(
+            (SSVEP_DATA_LENGTH, CHANNEL_COUNT), dtype=np.float64
+        )
+        self._raw_data_ring = np.zeros(
             (SSVEP_DATA_LENGTH, CHANNEL_COUNT), dtype=np.float64
         )
         self.write_index = 0
@@ -190,6 +205,7 @@ class SerialThread(QtCore.QThread):
         # O(1) 环形写入；每次覆盖最旧采样，不移动其余缓存内容。
         with self._buffer_lock:
             slot = self.write_index % self.max_data_length
+            self._raw_data_ring[slot, :] = values
             self._data_ring[slot, :] = filtered_values
             self.write_index += 1
             self._buffer_count = min(self._buffer_count + 1, self.max_data_length)
@@ -207,6 +223,13 @@ class SerialThread(QtCore.QThread):
 
     def get_data_range(self, start_index, num):
         """复制指定绝对帧区间，返回形状为 (通道数, num) 的数据。"""
+        return self._get_data_range(start_index, num, self._data_ring)
+
+    def get_raw_data_range(self, start_index, num):
+        """复制指定绝对帧区间的未滤波 EEG，形状为 (通道数, num)。"""
+        return self._get_data_range(start_index, num, self._raw_data_ring)
+
+    def _get_data_range(self, start_index, num, source_ring):
         start_index = int(start_index)
         num = int(num)
         if start_index < 0 or num <= 0:
@@ -227,10 +250,10 @@ class SerialThread(QtCore.QThread):
             start_slot = start_index % self.max_data_length
             first_count = min(num, self.max_data_length - start_slot)
             snapshot = np.empty((num, CHANNEL_COUNT), dtype=np.float64)
-            snapshot[:first_count] = self._data_ring[start_slot:start_slot + first_count]
+            snapshot[:first_count] = source_ring[start_slot:start_slot + first_count]
             remaining = num - first_count
             if remaining:
-                snapshot[first_count:] = self._data_ring[:remaining]
+                snapshot[first_count:] = source_ring[:remaining]
 
         return snapshot.T
 
@@ -330,6 +353,11 @@ class SSVEPApp(QWidget):
         self.history = []
 
         self._frequencies = list(SSVEP_TARGET_FREQUENCIES_HZ)
+        self.paradigm = STIMULUS_PARADIGM
+        self.stimulus_backend = None
+        self._stimulus_frame_index = 0
+        self._last_frame_time_ns = None
+        self._frame_intervals = []
         self._channel = list(SSVEP_DEFAULT_CHANNEL_MAPPING)
         self.orgFs = SAMPLE_RATE
         self.tlen = SSVEP_TRIAL_DURATION_SECONDS
@@ -337,8 +365,11 @@ class SSVEPApp(QWidget):
     # ---------------- 参数 ----------------
 
     def target_frequencies(self):
-        """界面上 4 个方块对应的频率。"""
+        """界面上各刺激目标对应的频率。"""
         return list(self._frequencies)
+
+    def target_labels(self):
+        return ["F{}".format(index + 1) for index in range(len(self.target_frequencies()))]
 
     def initPara(self, serial_port=None, Fs=SAMPLE_RATE,
                  tlen=SSVEP_TRIAL_DURATION_SECONDS, channel=None):
@@ -357,14 +388,20 @@ class SSVEPApp(QWidget):
         ):
             raise ValueError("通道必须是 0 到 7 之间不重复的整数")
 
-        self._frequencies = list(SSVEP_TARGET_FREQUENCIES_HZ)
+        self._frequencies = list(self.target_frequencies())
         target_count = len(self._frequencies)
-        if target_count != 4:
-            raise ValueError("当前版本固定为 4 个刺激目标")
+        if getattr(self, "piano_mode", False):
+            if not 2 <= target_count <= len(PIANO_SSVEP_TARGET_FREQUENCIES_HZ):
+                raise ValueError("钢琴模式需有 2 到 {} 个根音目标".format(
+                    len(PIANO_SSVEP_TARGET_FREQUENCIES_HZ)
+                ))
+        elif target_count != 4:
+            raise ValueError("标准模式固定为 4 个刺激目标")
 
         # key_fre / key_phr 按旧布局保留二维结构，便于逐目标取相位。
         self.key_fre = [self._frequencies]
         self.key_phr = [[(index * 0.5) % 1.0 for index in range(target_count)]]
+        self._setup_stimulus_backend()
 
         self._serial_port_name = serial_port or DEFAULT_PORT
         logging.info("刺激频率：%s，单轮时长 %.1fs，Fs=%d",
@@ -378,13 +415,59 @@ class SSVEPApp(QWidget):
         self.buttonAbove.clicked.connect(self._on_start_clicked)
         self._space_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self)
         self._space_shortcut.setContext(Qt.WindowShortcut)
-        self._space_shortcut.activated.connect(self._on_start_clicked)
+        self._space_shortcut.activated.connect(self._on_space_shortcut)
         self.buttonMode.clicked.connect(self._toggle_classifier_mode)
         self.buttonTraining.clicked.connect(self._toggle_training_capture)
         self.buttonImpedance.clicked.connect(self._toggle_impedance_observation)
+        self.comboParadigm.currentIndexChanged.connect(self._on_paradigm_changed)
 
         if self._serial_port_name:
             self._connect_serial(self._serial_port_name)
+
+    def _setup_stimulus_backend(self):
+        targets = [
+            {"id": index, "frequency": frequency,
+             "phase": self.key_phr[0][index] * math.pi}
+            for index, frequency in enumerate(self._frequencies)
+        ]
+        if self.paradigm == "ring":
+            backend = NewtonRingBackend(
+                rm=NEWTON_RING_RM, grid_step=NEWTON_RING_GRID_STEP,
+                spatial_scale=NEWTON_RING_C,
+                contrast=NEWTON_RING_CONTRAST,
+                radius_fraction=NEWTON_RING_RADIUS_FRACTION,
+                phase_offset=NEWTON_RING_PHASE_OFFSET,
+            )
+        else:
+            backend = FlickerBlockBackend(square_wave=SSVEP_USE_SQUARE_WAVE)
+        backend.setup(targets, NEWTON_RING_REFRESH_RATE_HZ)
+        self.stimulus_backend = backend
+
+    def _on_paradigm_changed(self, _index):
+        paradigm = self.comboParadigm.currentData()
+        if paradigm not in ("block", "ring", "circles"):
+            return
+        self.set_stimulus_paradigm(paradigm)
+
+    def set_stimulus_paradigm(self, paradigm):
+        """切换刺激绘制后端；只允许在试次空闲时切换。"""
+        if paradigm not in ("block", "ring", "circles"):
+            raise ValueError("刺激范式必须是 block、ring 或 circles")
+        if self.timer.isActive() or self._waiting_for_data or self._processing_blink:
+            if hasattr(self, "comboParadigm"):
+                previous = self.comboParadigm.findData(self.paradigm)
+                self.comboParadigm.blockSignals(True)
+                self.comboParadigm.setCurrentIndex(previous)
+                self.comboParadigm.blockSignals(False)
+            QMessageBox.information(self, "当前正在进行实验", "请在试次结束后切换刺激范式。")
+            return
+        self.paradigm = paradigm
+        if self._frequencies:
+            self._setup_stimulus_backend()
+        if hasattr(self, "piano"):
+            self.piano.set_stimulus_paradigm(paradigm)
+        logging.info("刺激范式：%s；刷新率配置：%.3f Hz", paradigm,
+                     NEWTON_RING_REFRESH_RATE_HZ)
 
     def _toggle_classifier_mode(self, enabled):
         self._svm_mode = bool(enabled)
@@ -586,6 +669,12 @@ class SSVEPApp(QWidget):
 
         self._start_warmup()
 
+    def _on_space_shortcut(self):
+        """对比采集时空格只启动一次刺激，不用作中途停止键。"""
+        if getattr(self, "piano_compare_mode", False) and self.timer.isActive():
+            return
+        self._on_start_clicked()
+
     def _start_warmup(self):
         """等待环形缓存积累足够一轮刺激的数据。"""
         self._waiting_for_data = True
@@ -641,12 +730,19 @@ class SSVEPApp(QWidget):
         self.buttonAbove.setText("刺激进行中…")
         self.labelFreq.setText("…")
         self.labelScore.setText("采集中，请注视目标")
+        self._stimulus_frame_index = 0
+        self._last_frame_time_ns = None
+        self._frame_intervals = []
         self.timer.start()
-        logging.info("开始闪烁：%s", self.key_fre)
+        logging.info("开始刺激：范式=%s，目标频率=%s，时长=%.3fs，刷新率配置=%.3f Hz",
+                     self.paradigm, self.key_fre[0], self.tlen,
+                     NEWTON_RING_REFRESH_RATE_HZ)
 
     def _stop_blink(self):
         """中途停止：只停定时器，不触发识别。"""
         self.timer.stop()
+        if self.stimulus_backend is not None:
+            self.stimulus_backend.stop()
         self.count = 0
         for button in self.buttons:
             button.changeColor(255)
@@ -659,15 +755,35 @@ class SSVEPApp(QWidget):
 
     def onTimerOut(self):
         self.count += 1
+        now_ns = time.perf_counter_ns()
+        if self._last_frame_time_ns is not None:
+            self._frame_intervals.append((now_ns - self._last_frame_time_ns) / 1e9)
+        self._last_frame_time_ns = now_ns
         if self.count == 1:
-            self._blink_started_ns = time.perf_counter_ns()
+            self._blink_started_ns = now_ns
             if self.serial_thread is not None:
                 self._trial_start_index = self.serial_thread.get_write_index()
+            for index, frequency in enumerate(self.key_fre[0]):
+                self.stimulus_backend.start(
+                    index, frequency, self.key_phr[0][index] * math.pi, self.tlen
+                )
 
-        # 用单调时钟计算相位，避免定时器延迟累积成刺激频率漂移。
-        x = (time.perf_counter_ns() - self._blink_started_ns) / 1e9
-        for index in range(len(self.key_fre[0])):
-            self.buttons[index].changeColor(self.calculate_color(x, index))
+        # 方块后端沿用原单调时钟相位；牛顿环使用帧编号离散相位。
+        x = (now_ns - self._blink_started_ns) / 1e9
+        for index in range(min(len(self.key_fre[0]), len(self.buttons))):
+            if self.paradigm == "ring":
+                frame = self.stimulus_backend.next_frame(
+                    index, self._stimulus_frame_index, x,
+                    (self.buttons[index].width(), self.buttons[index].height()),
+                )
+                self.buttons[index].setStimulusFrame(frame)
+            else:
+                color = self.stimulus_backend.next_frame(
+                    index, self._stimulus_frame_index, x,
+                    (self.buttons[index].width(), self.buttons[index].height()),
+                )
+                self.buttons[index].changeColor(color)
+        self._stimulus_frame_index += 1
 
         if x >= self.tlen:
             self.end_blink()
@@ -685,6 +801,8 @@ class SSVEPApp(QWidget):
 
     def end_blink(self):
         self.timer.stop()
+        if self.stimulus_backend is not None:
+            self.stimulus_backend.stop()
         if self._processing_blink:
             return
 
@@ -692,6 +810,18 @@ class SSVEPApp(QWidget):
         logging.info(
             "闪烁结束：目标 %.3fs，实测 %.1fms（含调度开销）", self.tlen, elapsed_ms
         )
+        if self._frame_intervals:
+            measured_rate = 1.0 / float(np.mean(self._frame_intervals))
+            logging.info("刺激帧统计：帧数=%d，Qt 回调平均刷新率=%.3f Hz，配置刷新率=%.3f Hz",
+                         len(self._frame_intervals) + 1, measured_rate,
+                         NEWTON_RING_REFRESH_RATE_HZ)
+            if self.paradigm == "ring":
+                estimated = [
+                    frequency * measured_rate / NEWTON_RING_REFRESH_RATE_HZ
+                    for frequency in self.key_fre[0]
+                ]
+                logging.info("牛顿环估算实际频率（按 Qt 回调帧率）：%s Hz",
+                             [round(value, 4) for value in estimated])
 
         for button in self.buttons:
             button.changeColor(255)
@@ -772,16 +902,17 @@ class SSVEPApp(QWidget):
             return
 
         frequency = frequencies[index]
+        target_label = self.target_labels()[index]
         self.labelFreq.setText("{:.2f} Hz".format(frequency))
         self.labelScore.setText(
-            "目标 F{} · {} {} {:.3f}".format(
-                index + 1, method,
+            "目标 {} · {} {} {:.3f}".format(
+                target_label, method,
                 "置信度" if method == "RBF-SVM" else "分数", score,
             )
         )
 
         self.history.insert(
-            0, "F{} {:.2f}Hz [{} {:.2f}]".format(index + 1, frequency, method, score)
+            0, "{} {:.2f}Hz [{} {:.2f}]".format(target_label, frequency, method, score)
         )
         self.history = self.history[:8]
         self.labelHistory.setText("历史：" + "  →  ".join(self.history))
@@ -790,6 +921,10 @@ class SSVEPApp(QWidget):
             button.changeColor("#E8B04B" if position == index else "white")
 
         logging.info("识别结果：%s F%d %.2fHz 分数 %.4f", method, index + 1, frequency, score)
+        self.on_target_recognized(index)
+
+    def on_target_recognized(self, index):
+        """供实验模式把分类结果接到对应任务逻辑。"""
 
     def _show_result_error(self, message):
         self.labelFreq.setText("—")
@@ -836,6 +971,855 @@ class SSVEPApp(QWidget):
             self.close()
         else:
             super().keyPressEvent(event)
+
+
+class PianoCompareController:
+    """为钢琴块控制台提供可选的独立对比采集生命周期。"""
+
+    def __init__(self, app):
+        self.app = app
+        self.recorder = None
+        self.last_sample_index = None
+        self.stimulation_start_index = None
+        self.trial_score_index = None
+        self.trial_repeat_index = None
+        self.target_index = 0
+        self.target_repeat_count = 0
+        self.trial_number = 0
+        self.trial_id = None
+        self.pending_window = None
+        self.window_index = 0
+        self.trial_open = False
+        self.saved_path = None
+        self.capture_timer = QTimer(app)
+        self.capture_timer.setTimerType(Qt.PreciseTimer)
+        self.capture_timer.setInterval(PIANO_COMPARE_CAPTURE_INTERVAL_MS)
+        self.capture_timer.timeout.connect(self.capture_samples)
+
+    def start(self):
+        app = self.app
+        if self.recorder is not None:
+            if not self.sequence_complete:
+                self.begin_trial()
+            return
+        if app.serial_thread is None or not app.serial_thread.isRunning():
+            return
+
+        start_index = app.serial_thread.get_write_index()
+        self.last_sample_index = start_index
+        self.stimulation_start_index = start_index
+        self.saved_path = None
+        self.trial_number = 0
+        self.trial_id = None
+        self.target_index = 0
+        self.target_repeat_count = 0
+        session_id = app._compare_session_id or time.strftime("piano_%Y%m%d_%H%M%S")
+        self.recorder = PianoCompareRecorder(
+            Path(__file__).resolve().parent / PIANO_COMPARE_DATA_DIRECTORY,
+            session_id, app.paradigm, start_index,
+            {
+                "score_name": "七白键固定采集序列",
+                "score_chords": list(app.target_labels()),
+                "score_step_info": [],
+                "acquisition_order": list(app.target_labels()),
+                "repetitions_per_white_key": int(
+                    PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
+                ),
+                "target_roots": app.target_labels(),
+                "target_frequencies_hz": app.target_frequencies(),
+                "sample_rate": float(app.orgFs),
+                "channel_indices": list(app._channel),
+                "eeg": "50 Hz notch filtered; used for online and offline FBCCA",
+                "eeg_raw": "unfiltered float32 frame values converted to float64 volts",
+                "online_window_seconds": float(PIANO_COMPARE_WINDOW_SECONDS),
+                "online_time_windows_seconds": list(
+                    PIANO_COMPARE_TIME_WINDOWS_SECONDS
+                ),
+                "online_update_interval_seconds": float(
+                    PIANO_COMPARE_UPDATE_INTERVAL_SECONDS
+                ),
+                "visual_latency_seconds": float(PIANO_COMPARE_LATENCY_SECONDS),
+            },
+        )
+        self.recorder.add_event("stimulation_start", start_index,
+                                paradigm=app.paradigm)
+        self.begin_trial(start_index)
+        self.capture_timer.start()
+        app.labelStatus.setText(
+            "三范式采集记录中：{}；按七个白键顺序各完成 {} 次后可切换范式。".format(
+                app.paradigm, PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
+            )
+        )
+
+    def begin_trial(self, sample_index=None):
+        """记录一次由空格触发的独立刺激起点。"""
+        app = self.app
+        if self.recorder is None or self.sequence_complete:
+            return
+        if sample_index is None:
+            sample_index = app.serial_thread.get_write_index()
+        self.stimulation_start_index = int(sample_index)
+        self.trial_score_index = self.target_index
+        self.trial_repeat_index = self.target_repeat_count
+        self.trial_number += 1
+        self.trial_id = "{}-{}".format(self.recorder.session_id, self.trial_number)
+        self.window_index = 0
+        self.trial_open = True
+        self.record_current_target(self.stimulation_start_index)
+        self.recorder.add_event(
+            "trial_start", self.stimulation_start_index,
+            trial_id=self.trial_id,
+            score_index=self.trial_score_index,
+            target_index=self.target_index,
+            white_key_number=self.target_index + 1,
+            repeat_index=self.trial_repeat_index,
+            repeat_number=self.trial_repeat_index + 1,
+            true_index=self._current_true_index(),
+            true_root=self._current_true_root(),
+            chord=self._current_chord(),
+            paradigm=app.paradigm,
+        )
+
+    def _current_true_index(self):
+        if 0 <= self.target_index < len(self.app.target_labels()):
+            return self.target_index
+        return None
+
+    def _current_true_root(self):
+        index = self._current_true_index()
+        return self.app.target_labels()[index] if index is not None else None
+
+    def _current_chord(self):
+        index = self.target_index
+        if not 0 <= index < len(self.app.target_labels()):
+            return None
+        return self.app.target_labels()[index]
+
+    def end_trial(self, sample_index=None):
+        app = self.app
+        if self.recorder is None or not self.trial_open:
+            return
+        end_index = (self.recorder.next_sample_index if sample_index is None
+                     else int(sample_index))
+        self.recorder.add_event(
+            "trial_end", end_index,
+            trial_id=self.trial_id,
+            score_index=self.trial_score_index,
+            target_index=self.target_index,
+            white_key_number=self.target_index + 1,
+            repeat_index=self.trial_repeat_index,
+            repeat_number=self.trial_repeat_index + 1,
+            paradigm=app.paradigm,
+        )
+        self.recorder.add_event(
+            "target_end", end_index,
+            trial_id=self.trial_id,
+            score_index=self.trial_score_index,
+            target_index=self.target_index,
+            white_key_number=self.target_index + 1,
+            repeat_index=self.trial_repeat_index,
+            repeat_number=self.trial_repeat_index + 1,
+        )
+        self.trial_open = False
+        self.trial_id = None
+        self.target_repeat_count += 1
+        if self.target_repeat_count >= PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY:
+            self.target_index += 1
+            self.target_repeat_count = 0
+        if not self.sequence_complete:
+            app.labelScore.setText(
+                "完成：白键 {}/{} 第 {}/{} 次；下一次按空格采集 {}".format(
+                    self.trial_score_index + 1,
+                    len(app.target_labels()),
+                    self.trial_repeat_index + 1,
+                    PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
+                    app.target_labels()[self.target_index],
+                )
+            )
+
+    @property
+    def sequence_complete(self):
+        return self.target_index >= len(self.app.target_labels())
+
+    def record_current_target(self, sample_index):
+        app = self.app
+        if self.recorder is None or self._current_true_index() is None:
+            return
+        root_index = self._current_true_index()
+        self.recorder.add_event(
+            "target_start", sample_index,
+            trial_id=self.trial_id,
+            score_index=self.target_index,
+            target_index=self.target_index,
+            white_key_number=self.target_index + 1,
+            repeat_index=self.trial_repeat_index,
+            repeat_number=self.trial_repeat_index + 1,
+            chord=app.target_labels()[root_index],
+            true_index=root_index,
+            true_root=app.target_labels()[root_index],
+        )
+
+    def capture_samples(self):
+        app = self.app
+        if self.recorder is None:
+            return
+        if app.serial_thread is None or not app.serial_thread.isRunning():
+            self.stop_stimulation()
+            self.finish("serial_stopped")
+            return
+        try:
+            self._collect_samples()
+        except Exception as error:
+            logging.exception("三范式对比 EEG 数据记录失败")
+            app.labelStatus.setText("数据记录失败：{}".format(error))
+            self.stop_stimulation()
+            self.finish("capture_error", capture_final=False)
+
+    def _collect_samples(self):
+        app = self.app
+        end_index = app.serial_thread.get_write_index()
+        sample_count = end_index - self.last_sample_index
+        if sample_count <= 0:
+            return
+        raw_data = app.serial_thread.get_raw_data_range(
+            self.last_sample_index, sample_count
+        )
+        filtered_data = app.serial_thread.get_data_range(
+            self.last_sample_index, sample_count
+        )
+        self.recorder.append_samples(
+            self.last_sample_index,
+            raw_data[app._channel, :], filtered_data[app._channel, :],
+        )
+        self.last_sample_index = end_index
+
+    def process_window(self):
+        app = self.app
+        if (self.recorder is None or not app._compare_trial_active or
+                app._processing_blink or
+                app._waiting_for_data or app.serial_thread is None or
+                not app.serial_thread.isRunning()):
+            return
+        if self.sequence_complete:
+            app._beta_timer.stop()
+            return
+
+        if self.window_index >= len(PIANO_COMPARE_TIME_WINDOWS_SECONDS):
+            return
+        window_seconds = float(
+            PIANO_COMPARE_TIME_WINDOWS_SECONDS[self.window_index]
+        )
+        latency_samples = int(round(app.orgFs * PIANO_COMPARE_LATENCY_SECONDS))
+        window_samples = int(round(app.orgFs * window_seconds))
+        start_index = self.stimulation_start_index + latency_samples
+        end_index = start_index + window_samples
+        if app.serial_thread.get_write_index() < end_index:
+            return
+        try:
+            eeg_data = app.serial_thread.get_data_range(start_index, window_samples)
+            self.pending_window = {
+                "window_start_index": start_index,
+                "window_end_index": end_index,
+                "window_seconds": window_seconds,
+                "trial_id": self.trial_id,
+                "score_index": self.trial_score_index,
+                "white_key_number": self.trial_score_index + 1,
+                "repeat_index": self.trial_repeat_index,
+                "repeat_number": self.trial_repeat_index + 1,
+                "true_index": self._current_true_index(),
+            }
+            worker = BlinkProcessingWorker(
+                eeg_data, app._channel, app.key_fre[0], app.orgFs,
+                use_svm=False,
+            )
+            app._processing_blink = True
+            app._blink_worker = worker
+            worker.result_ready.connect(self.on_result)
+            worker.finished.connect(app._on_blink_worker_finished)
+            worker.start()
+            self.window_index += 1
+        except Exception as error:
+            logging.exception("三范式对比滑窗识别失败")
+            app.labelScore.setText("对比采集识别错误：{}".format(error))
+
+    def on_result(self, result):
+        if self.pending_window is not None and self.recorder is not None:
+            pending = self.pending_window
+            if "error" in result:
+                self.recorder.add_event(
+                    "classification_error", pending["window_end_index"],
+                    trial_id=pending["trial_id"],
+                    score_index=pending["score_index"],
+                    repeat_index=pending["repeat_index"],
+                    white_key_number=self.trial_score_index + 1,
+                    repeat_number=self.trial_repeat_index + 1,
+                    message=str(result["error"]),
+                    window_start_index=pending["window_start_index"],
+                    window_end_index=pending["window_end_index"],
+                    window_seconds=pending["window_seconds"],
+                )
+            else:
+                pending["score"] = float(result["score"])
+        self.app._on_blink_result(result)
+        if "error" in result:
+            self.pending_window = None
+
+    def on_target_recognized(self, index):
+        app = self.app
+        pending = self.pending_window
+        labels = app.target_labels()
+        if (self.trial_score_index is None or
+                not 0 <= int(index) < len(labels)):
+            return
+        true_index = pending.get("true_index") if pending else None
+        correct = true_index is not None and int(index) == int(true_index)
+        app.labelScore.setText(
+            "白键 {} · 窗口 {:.2f}s · 识别 {}（{}）".format(
+                labels[self.trial_score_index],
+                pending["window_seconds"] if pending else 0.0,
+                labels[int(index)], "正确" if correct else "错误",
+            )
+        )
+        if pending is not None and self.recorder is not None:
+            self.recorder.add_event(
+                "decision", pending["window_end_index"],
+                trial_id=pending["trial_id"],
+                score_index=pending["score_index"],
+                repeat_index=pending["repeat_index"],
+                white_key_number=self.trial_score_index + 1,
+                repeat_number=self.trial_repeat_index + 1,
+                true_index=pending["true_index"],
+                true_root=(labels[pending["true_index"]]
+                           if pending["true_index"] is not None else None),
+                predicted_index=int(index),
+                predicted_root=labels[int(index)],
+                score=pending.get("score"),
+                window_start_index=pending["window_start_index"],
+                window_end_index=pending["window_end_index"],
+                window_seconds=pending["window_seconds"],
+                correct=bool(correct),
+            )
+        self.pending_window = None
+
+    def after_worker(self):
+        self.complete_if_ready()
+
+    def complete_if_ready(self):
+        if (not self.sequence_complete or self.app._processing_blink or
+                self.recorder is None):
+            return
+        self.stop_stimulation()
+        path = self.finish("sequence_completed")
+        if path is not None:
+            self.app.labelScore.setText(
+                "七个白键各采集 {} 次；数据已保存。".format(
+                    PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
+                )
+            )
+            self.app.labelStatus.setText("数据文件：{}".format(path))
+            self.app.buttonAbove.setText("本范式采集完成")
+            self.app.buttonAbove.setEnabled(False)
+            self.app.buttonMode.setEnabled(True)
+            self.app.buttonCompareMode.setEnabled(True)
+
+    def stop_stimulation(self):
+        app = self.app
+        app._beta_timer.stop()
+        app.timer.stop()
+        if hasattr(app, "piano"):
+            app.piano.stop_hosted_stimulation()
+
+    def finish(self, reason, capture_final=True):
+        if self.recorder is None:
+            return self.saved_path
+        self.capture_timer.stop()
+        if (capture_final and self.app.serial_thread is not None and
+                self.app.serial_thread.isRunning()):
+            try:
+                self._collect_samples()
+            except Exception:
+                logging.exception("停止时补记 EEG 数据失败")
+                reason = "{};final_capture_error".format(reason)
+        end_index = self.recorder.next_sample_index
+        try:
+            self.end_trial(end_index)
+            self.saved_path = self.recorder.save(end_index, reason)
+            logging.info("三范式对比数据已保存：%s", self.saved_path)
+            return self.saved_path
+        except Exception as error:
+            logging.exception("保存三范式对比数据失败")
+            self.app.labelStatus.setText("数据保存失败：{}".format(error))
+            return None
+        finally:
+            self.recorder = None
+            self.pending_window = None
+
+
+class PianoSSVEPApp(SSVEPApp):
+    """钢琴块模式：按导入曲谱根音数量动态设置 FBCCA 目标。"""
+
+    piano_mode = True
+    beta_mode = False
+    piano_compare_mode = False
+
+    def __init__(self):
+        super().__init__()
+        self.beta_mode = bool(type(self).beta_mode)
+        self.piano_compare_mode = bool(type(self).piano_compare_mode)
+        self._beta_mode_before_compare = self.beta_mode
+        self._compare_session_id = None
+        self._compare_controller = PianoCompareController(self)
+        self._compare_trial_active = False
+        self._piano_target_labels = ["C", "F", "G"]
+        self._piano_target_frequencies = list(PIANO_SSVEP_TARGET_FREQUENCIES_HZ[:3])
+        self._beta_timer = QTimer(self)
+        self._beta_timer.setTimerType(Qt.PreciseTimer)
+        update_seconds = (
+            PIANO_COMPARE_UPDATE_INTERVAL_SECONDS if self.piano_compare_mode
+            else PIANO_BETA_UPDATE_INTERVAL_SECONDS
+        )
+        self._beta_timer.setInterval(max(1, int(round(update_seconds * 1000))))
+        self._beta_timer.timeout.connect(self._process_beta_window)
+        self._beta_candidate = None
+        self._beta_candidate_count = 0
+        self._beta_latched_target = None
+        self._beta_last_trigger_time = 0.0
+
+    def target_frequencies(self):
+        return list(self._piano_target_frequencies)
+
+    def target_labels(self):
+        return list(self._piano_target_labels)
+
+    def _on_piano_targets_changed(self, roots, frequencies):
+        self._piano_target_labels = list(roots)
+        self._piano_target_frequencies = list(frequencies)
+        self._frequencies = list(frequencies)
+        self.key_fre = [list(frequencies)]
+        self.key_phr = [[(index * 0.5) % 1.0 for index in range(len(frequencies))]]
+        self._setup_stimulus_backend()
+        if hasattr(self, "labelScore"):
+            self.labelScore.setText(
+                ("白键目标：{}（按 C4–B4 顺序）" if self.piano_compare_mode else
+                 "曲谱根音目标：{}（按琴键位置排列）").format("、".join(roots))
+            )
+        if hasattr(self, "_piano_help_label"):
+            if self.piano_compare_mode:
+                self._piano_help_label.setText(
+                    "选择方块、牛顿环或圆形加八点范式。七个白键按顺序各采集 {} 次；"
+                    "每按一次空格采集一次，不因识别错误重采。完成一个范式后再切换下一个。"
+                    .format(PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY)
+                )
+            else:
+                self._piano_help_label.setText(
+                    "钢琴键盘与曲谱在独立窗口中显示。识别目标按曲谱根音自动排列：{}。\n"
+                    "本窗口用于串口连接、阻抗观察和查看脑电识别结果。".format(
+                        " / ".join(roots)
+                    )
+                )
+
+    def _on_start_clicked(self):
+        if (self.piano_compare_mode and
+                (self._compare_controller.sequence_complete or
+                 self.timer.isActive() or self._waiting_for_data or
+                 self._processing_blink)):
+            return
+        if (self.beta_mode and not self.piano_compare_mode and
+                hasattr(self, "piano") and not self.piano.score_loaded):
+            QMessageBox.information(
+                self, "请先导入曲谱",
+                "Beta 模式需要导入曲谱，用于判断识别和弦是否正确。",
+            )
+            return
+        super()._on_start_clicked()
+
+    def initEvent(self):
+        super().initEvent()
+        self.buttonBetaMode.clicked.connect(self._set_beta_mode)
+        self.buttonCompareMode.clicked.connect(self._set_compare_mode)
+        try:
+            from piano_ssvep import SSVEP_Piano
+            self.piano = SSVEP_Piano(
+                hosted=True, beta_mode=self.beta_mode,
+                comparison_mode=self.piano_compare_mode,
+                paradigm=self.paradigm,
+                on_targets_changed=self._on_piano_targets_changed,
+                can_import_score=lambda: (
+                    not self.timer.isActive() and
+                    not self._waiting_for_data and
+                    not self._processing_blink
+                ),
+            )
+        except Exception as error:
+            try:
+                import pygame
+                pygame.quit()
+            except ImportError:
+                pass
+            QMessageBox.critical(
+                self, "钢琴块模块启动失败",
+                "无法启动钢琴显示或音频：{}\n请确认已安装 pygame，并检查显示环境。".format(error),
+            )
+            self.close()
+            raise
+        self._piano_timer = QTimer(self)
+        self._piano_timer.setTimerType(Qt.PreciseTimer)
+        interval = max(1, int(round(1000.0 / PIANO_DISPLAY_REFRESH_RATE_HZ)))
+        self._piano_timer.setInterval(interval)
+        self._piano_timer.timeout.connect(self._update_piano)
+        self._piano_timer.start()
+
+    def _update_piano(self):
+        self.piano.update_frame()
+        if not self.piano.running:
+            self.close()
+
+    def _begin_blink_timer(self):
+        self._compare_trial_active = bool(self.piano_compare_mode)
+        super()._begin_blink_timer()
+        self.buttonBetaMode.setEnabled(False)
+        self.buttonCompareMode.setEnabled(False)
+        if hasattr(self, "piano"):
+            self.piano.start_hosted_stimulation()
+        if self.beta_mode:
+            self._beta_candidate = None
+            self._beta_candidate_count = 0
+            self._beta_latched_target = None
+            self._beta_last_trigger_time = 0.0
+            self._beta_timer.start()
+            self.labelScore.setText(
+                "Beta 连续识别：滑窗 {:.1f}s，等待稳定结果".format(
+                    PIANO_BETA_WINDOW_SECONDS
+                )
+            )
+        if self.piano_compare_mode:
+            self._compare_controller.start()
+            self.labelScore.setText(
+                "采集目标：白键 {} 第 {}/{} 次；窗长 {:.2f}–{:.2f}s".format(
+                    self.target_labels()[self._compare_controller.target_index],
+                    self._compare_controller.target_repeat_count + 1,
+                    PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
+                    PIANO_COMPARE_TIME_WINDOWS_SECONDS[0],
+                    PIANO_COMPARE_TIME_WINDOWS_SECONDS[-1],
+                )
+            )
+
+    def _set_beta_mode(self, enabled):
+        """由钢琴块窗口切换识别模式；只允许在刺激开始前调用。"""
+        if self.piano_compare_mode:
+            self.buttonBetaMode.setChecked(False)
+            return
+        if self.timer.isActive() or self._waiting_for_data or self._processing_blink:
+            return
+        self.beta_mode = bool(enabled)
+        if hasattr(self, "piano"):
+            self.piano.beta_mode = self.beta_mode
+        self.setWindowTitle(
+            "YuEEG · 钢琴块 Beta（连续识别）" if self.beta_mode
+            else "YuEEG · 钢琴块 SSVEP（曲谱根音）"
+        )
+        if hasattr(self, "_piano_title_label"):
+            self._piano_title_label.setText(
+                "钢琴块 Beta 实验控制台" if self.beta_mode else "钢琴块实验控制台"
+            )
+        if hasattr(self, "_piano_help_label"):
+            self._piano_help_label.setText(
+                "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
+                "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
+                if self.beta_mode else
+                "钢琴键盘与曲谱在独立窗口中显示。请在钢琴窗口导入曲谱；\n"
+                "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
+            )
+        self._beta_candidate = None
+        self._beta_candidate_count = 0
+        self._beta_latched_target = None
+        if hasattr(self, "labelScore"):
+            self.labelScore.setText(
+                "Beta 已开启：启动后连续识别" if self.beta_mode else "标准单轮识别模式"
+            )
+        if hasattr(self, "buttonBetaMode"):
+            self.buttonBetaMode.setChecked(self.beta_mode)
+            self.buttonBetaMode.setText(
+                "Beta 模式：已开启" if self.beta_mode else "启用 Beta 模式"
+            )
+
+    def _set_compare_mode(self, enabled):
+        """在钢琴块控制台启用/退出独立的三范式数据采集。"""
+        enabled = bool(enabled)
+        if (self.timer.isActive() or self._waiting_for_data or
+                self._processing_blink or
+                (not enabled and self._compare_controller.recorder is not None)):
+            self.buttonCompareMode.setChecked(self.piano_compare_mode)
+            QMessageBox.information(
+                self, "当前正在进行实验", "请在当前采集序列结束后切换采集模式。"
+            )
+            return
+        if enabled == self.piano_compare_mode:
+            return
+
+        if enabled:
+            self._beta_mode_before_compare = self.beta_mode
+            self.beta_mode = True
+        else:
+            self.beta_mode = self._beta_mode_before_compare
+        self.piano_compare_mode = enabled
+        update_seconds = (
+            PIANO_COMPARE_UPDATE_INTERVAL_SECONDS if enabled
+            else PIANO_BETA_UPDATE_INTERVAL_SECONDS
+        )
+        self._beta_timer.setInterval(max(1, int(round(update_seconds * 1000))))
+        if hasattr(self, "piano"):
+            self.piano.beta_mode = self.beta_mode
+            self.piano.set_comparison_mode(enabled)
+        self.buttonCompareMode.setChecked(enabled)
+        self.buttonCompareMode.setText(
+            "三范式对比采集：已开启" if enabled else "启用三范式对比采集"
+        )
+        self.buttonBetaMode.setChecked(self.beta_mode if not enabled else False)
+        self.buttonBetaMode.setEnabled(not enabled)
+        self.buttonBetaMode.setText(
+            "Beta 模式：已开启" if self.beta_mode and not enabled else "启用 Beta 模式"
+        )
+
+        if enabled:
+            self.setWindowTitle("YuEEG · 钢琴块三范式对比采集")
+            self._piano_title_label.setText("钢琴块三范式对比采集控制台")
+            self._piano_help_label.setText(
+                "选择方块、牛顿环或圆形加八点范式。七个白键按顺序各采集 {} 次；"
+                "每按一次空格采集一次，不因识别错误重采。完成一个范式后再切换下一个。"
+                .format(PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY)
+            )
+            self.labelScore.setText("对比采集模式已开启：开始后记录 EEG 与滑窗判断")
+        else:
+            self.setWindowTitle(
+                "YuEEG · 钢琴块 Beta（连续识别）" if self.beta_mode
+                else "YuEEG · 钢琴块 SSVEP（曲谱根音）"
+            )
+            self._piano_title_label.setText(
+                "钢琴块 Beta 实验控制台" if self.beta_mode else "钢琴块实验控制台"
+            )
+            self._piano_help_label.setText(
+                "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
+                "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
+                if self.beta_mode else
+                "钢琴键盘与曲谱在独立窗口中显示。请在钢琴窗口导入曲谱；\n"
+                "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
+            )
+            self.labelScore.setText(
+                "Beta 已开启：启动后连续识别" if self.beta_mode else "标准单轮识别模式"
+            )
+
+    def _start_warmup(self):
+        if not self.beta_mode:
+            return super()._start_warmup()
+        self._waiting_for_data = True
+        window_seconds = (
+            PIANO_COMPARE_WINDOW_SECONDS if self.piano_compare_mode
+            else PIANO_BETA_WINDOW_SECONDS
+        )
+        self._warmup_required_samples = int(self.orgFs * window_seconds)
+        self._warmup_deadline = time.monotonic() + SSVEP_WARMUP_TIMEOUT_SECONDS
+        self.buttonAbove.setEnabled(False)
+        self.buttonAbove.setText("准备中…")
+        QTimer.singleShot(50, self._poll_serial_warmup)
+
+    def _cancel_warmup(self, message):
+        super()._cancel_warmup(message)
+        self.buttonBetaMode.setEnabled(not self.piano_compare_mode)
+        self.buttonCompareMode.setEnabled(True)
+
+    def onTimerOut(self):
+        if self.piano_compare_mode:
+            return SSVEPApp.onTimerOut(self)
+        if not self.beta_mode:
+            return super().onTimerOut()
+        if self.count == 0:
+            self._blink_started_ns = time.perf_counter_ns()
+            if self.serial_thread is not None:
+                self._trial_start_index = self.serial_thread.get_write_index()
+        self.count += 1
+        elapsed = (time.perf_counter_ns() - self._blink_started_ns) / 1e9
+        for index in range(min(len(self.key_fre[0]), len(self.buttons))):
+            self.buttons[index].changeColor(self.calculate_color(elapsed, index))
+
+    def _process_beta_window(self):
+        if self.piano_compare_mode:
+            self._compare_controller.process_window()
+            return
+        if (not self.beta_mode or self._processing_blink or self._waiting_for_data or
+                self.serial_thread is None or not self.serial_thread.isRunning()):
+            return
+        window_samples = int(round(self.orgFs * PIANO_BETA_WINDOW_SECONDS))
+        end_index = self.serial_thread.get_write_index()
+        if end_index < window_samples:
+            return
+        try:
+            eeg_data = self.serial_thread.get_data_range(
+                end_index - window_samples, window_samples
+            )
+            worker = BlinkProcessingWorker(
+                eeg_data, self._channel, self.key_fre[0], self.orgFs,
+                use_svm=False,
+            )
+            self._processing_blink = True
+            self._blink_worker = worker
+            worker.result_ready.connect(self._on_blink_result)
+            worker.finished.connect(self._on_blink_worker_finished)
+            worker.start()
+        except Exception as error:
+            logging.exception("Beta 滑窗识别失败")
+            self.labelScore.setText("Beta 识别错误：{}".format(error))
+
+    def _stop_blink(self):
+        self._beta_timer.stop()
+        super()._stop_blink()
+        self.buttonBetaMode.setEnabled(not self.piano_compare_mode)
+        self.buttonCompareMode.setEnabled(True)
+        if hasattr(self, "piano"):
+            self.piano.stop_hosted_stimulation()
+        if self.piano_compare_mode:
+            path = self._compare_controller.finish("manual_stop")
+            if path is not None:
+                self.labelStatus.setText("部分采集数据已保存：{}".format(path))
+
+    def end_blink(self):
+        if self.piano_compare_mode:
+            self._compare_controller.end_trial()
+            self.timer.stop()
+            if self.stimulus_backend is not None:
+                self.stimulus_backend.stop()
+            self._beta_timer.stop()
+            self._compare_trial_active = False
+            self.count = 0
+            for button in self.buttons:
+                button.changeColor(255)
+            if hasattr(self, "piano"):
+                self.piano.stop_hosted_stimulation()
+            self.labelScore.setText("本次刺激结束；按空格触发下一次刺激")
+            if not self._processing_blink:
+                self._finish_blink_processing()
+            self._compare_controller.complete_if_ready()
+            return
+        if hasattr(self, "piano"):
+            self.piano.stop_hosted_stimulation()
+        super().end_blink()
+
+    def on_target_recognized(self, index):
+        if self.piano_compare_mode:
+            return self._compare_controller.on_target_recognized(index)
+        if not self.beta_mode:
+            accepted = self.piano.submit_ssvep_result(index)
+            if not accepted:
+                expected = (
+                    self.piano.score_chords[self.piano.score_index]
+                    if self.piano.score_index < len(self.piano.score_chords)
+                    else "无待演奏和弦"
+                )
+                self.labelScore.setText(
+                    "识别为 {}，当前应弹 {}；未演奏".format(
+                        self.target_labels()[index], expected
+                    )
+                )
+            return accepted
+        now = time.monotonic()
+        if index == self._beta_candidate:
+            self._beta_candidate_count += 1
+        else:
+            self._beta_candidate = index
+            self._beta_candidate_count = 1
+            if index != self._beta_latched_target:
+                self._beta_latched_target = None
+
+        if self._beta_candidate_count < PIANO_BETA_CONFIRMATIONS:
+            self.labelScore.setText(
+                "Beta 候选 {}：稳定确认 {}/{}".format(
+                    self.target_labels()[index], self._beta_candidate_count,
+                    PIANO_BETA_CONFIRMATIONS,
+                )
+            )
+            return
+        if self._beta_latched_target == index:
+            return
+        if now - self._beta_last_trigger_time < PIANO_BETA_REFRACTORY_SECONDS:
+            return
+
+        self._beta_latched_target = index
+        self._beta_last_trigger_time = now
+        accepted = self.piano.submit_ssvep_result(index)
+        if accepted:
+            self.labelScore.setText(
+                "Beta 已确认 {} · {:.1f}s 后演奏".format(
+                    self.target_labels()[index], PIANO_BETA_AUDIO_DELAY_SECONDS
+                )
+            )
+        else:
+            expected = (
+                self.piano.score_chords[self.piano.score_index]
+                if self.piano.score_index < len(self.piano.score_chords)
+                else "无待演奏和弦"
+            )
+            self.labelScore.setText(
+                "Beta 识别为 {}，当前应弹 {}；未演奏".format(
+                    self.target_labels()[index], expected
+                )
+            )
+
+    def _finish_blink_processing(self):
+        if self.piano_compare_mode:
+            self._processing_blink = False
+            self._trial_start_index = None
+            self.buttonMode.setEnabled(True)
+            self.buttonBetaMode.setEnabled(False)
+            self.buttonCompareMode.setEnabled(True)
+            if self._compare_controller.sequence_complete:
+                return
+            if not self._compare_trial_active:
+                self.buttonAbove.setEnabled(True)
+                self.buttonAbove.setText("按空格触发下一次刺激")
+            return
+        if not self.beta_mode:
+            super()._finish_blink_processing()
+            self.buttonBetaMode.setEnabled(True)
+            self.buttonCompareMode.setEnabled(True)
+            return
+        self._processing_blink = False
+        self._trial_start_index = None
+        self.buttonAbove.setEnabled(False)
+        self.buttonMode.setEnabled(False)
+        self.buttonBetaMode.setEnabled(False)
+        self.buttonCompareMode.setEnabled(False)
+        self.buttonAbove.setText("Beta 连续识别中…")
+
+    def _on_blink_worker_finished(self):
+        super()._on_blink_worker_finished()
+        if self.piano_compare_mode:
+            self._compare_controller.after_worker()
+
+    def closeEvent(self, event):
+        self._compare_controller.finish("window_closed")
+        super().closeEvent(event)
+        if not event.isAccepted():
+            return
+        if hasattr(self, "_piano_timer"):
+            self._piano_timer.stop()
+        self._beta_timer.stop()
+        if hasattr(self, "piano"):
+            self.piano.running = False
+            import pygame
+            pygame.quit()
+
+
+class PianoBetaSSVEPApp(PianoSSVEPApp):
+    """命令行直启 Beta；图形界面从钢琴块窗口中的开关切换。"""
+
+    beta_mode = True
+
+
+class PianoCompareSSVEPApp(PianoSSVEPApp):
+    """命令行直启钢琴块控制台的三范式对比采集模式。"""
+
+    beta_mode = True
+    piano_compare_mode = True
 
 
 class SSVEPMonitorApp(SSVEPApp):
@@ -1041,13 +2025,53 @@ def main(argv=None, with_monitor=False):
     parser.add_argument("--port", default=None, help="串口号；留空时在界面下拉框选择")
     parser.add_argument("--with-monitor", action="store_true",
                         help="在刺激界面中心显示 SSVEP 响应监视器")
+    parser.add_argument("--piano", action="store_true",
+                        help="启动根据曲谱根音动态设置目标的钢琴块模式")
+    parser.add_argument("--piano-beta", action="store_true",
+                        help="启动钢琴块 Beta 连续识别模式")
+    parser.add_argument("--piano-compare", action="store_true",
+                        help="启动钢琴块三范式对比采集模式")
+    parser.add_argument("--compare-session", default=None,
+                        help="对比采集会话标识；同一受试者的三种范式请使用相同标识")
+    parser.add_argument("--paradigm", choices=("block", "ring", "circles"),
+                        default=STIMULUS_PARADIGM,
+                        help="视觉刺激范式：block 方块，ring 牛顿环，circles 圆形加八点（默认：%(default)s）")
     args = parser.parse_args(argv)
     monitor_enabled = with_monitor or args.with_monitor
+    selected_piano_modes = sum((args.piano, args.piano_beta, args.piano_compare))
+    if selected_piano_modes > 1:
+        parser.error("--piano、--piano-beta 和 --piano-compare 只能选择一个")
+    if selected_piano_modes and monitor_enabled:
+        parser.error("钢琴块模式不能同时启用响应监视器")
 
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv[:1] + (argv or []))
-    window = SSVEPMonitorApp() if monitor_enabled else SSVEPApp()
+    piano_enabled = args.piano or args.piano_beta or args.piano_compare
+    piano_beta_enabled = args.piano_beta
+    piano_compare_enabled = args.piano_compare
+    if not piano_enabled and not monitor_enabled:
+        mode_dialog = QMessageBox()
+        mode_dialog.setWindowTitle("选择实验模式")
+        mode_dialog.setText("请选择本次要运行的 SSVEP 实验模式。")
+        mode_dialog.setIcon(QMessageBox.Question)
+        standard_button = mode_dialog.addButton("原版 SSVEP", QMessageBox.AcceptRole)
+        piano_button = mode_dialog.addButton("钢琴块", QMessageBox.AcceptRole)
+        mode_dialog.addButton("退出", QMessageBox.RejectRole)
+        mode_dialog.setDefaultButton(standard_button)
+        mode_dialog.exec_()
+        if mode_dialog.clickedButton() == piano_button:
+            piano_enabled = True
+        elif mode_dialog.clickedButton() != standard_button:
+            return 0
+
+    window = (PianoCompareSSVEPApp() if piano_compare_enabled else
+              PianoBetaSSVEPApp() if piano_beta_enabled else
+              PianoSSVEPApp() if piano_enabled else
+              SSVEPMonitorApp() if monitor_enabled else SSVEPApp())
+    window.paradigm = args.paradigm
+    if piano_compare_enabled:
+        window._compare_session_id = args.compare_session
     window.initPara(serial_port=args.port, channel=[1, 2, 3, 5, 6, 7])
     initUI(window, with_monitor=monitor_enabled)
     if monitor_enabled:

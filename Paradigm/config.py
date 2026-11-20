@@ -2,133 +2,147 @@
 """共享硬件、协议、采样与信号分析参数。"""
 
 # 串口及采集设备
-DEFAULT_PORT = "COM7"  # 默认连接的设备串口号，可按实际端口修改
-BAUD_RATE = 921600  # 上位机与 v2.ino 通信使用的波特率
-SAMPLE_RATE = 500  # 下位机 EEG 数据的目标采样率，单位 Hz
-CHANNEL_COUNT = 8  # 每帧包含的 EEG 通道数
-CHANNEL_NAMES = ("T5", "P3", "Pz", "P4", "T6", "O1", "Oz", "O2")  # CH1–CH8 的显示名称
-OCCIPITAL_CHANNELS = {"O1": 5, "Oz": 6, "O2": 7}  # CH6–CH8 的 0 起始索引
+DEFAULT_PORT = "COM7"  # 默认串口；改成设备所在端口后程序从该端口采集 EEG。
+BAUD_RATE = 921600  # 串口波特率；必须与固件一致，否则会丢帧或无法解析。
+SAMPLE_RATE = 500  # 采样率 Hz；影响频谱计算、滤波频率换算和时间窗所含样本数。
+CHANNEL_COUNT = 8  # 每帧通道数；必须与固件帧载荷一致，否则解包失败。
+CHANNEL_NAMES = ("T5", "P3", "Pz", "P4", "T6", "O1", "Oz", "O2")  # 按通道顺序显示名称；调整顺序会改变图表标签。
+OCCIPITAL_CHANNELS = {"O1": 5, "Oz": 6, "O2": 7}  # 枕区通道的 0 起始索引；决定 SSVEP/α 分析使用哪些 EEG 通道。
 
 # 实时波形窗口快捷键：模式、缩放和睁闭眼标记使用不同按键。
-WAVEFORM_HOTKEY_NORMAL = "a"       # 正常采集模式
-WAVEFORM_HOTKEY_SELFTEST = "b"     # 下位机内部自检模式
-WAVEFORM_HOTKEY_IMPEDANCE = "c"    # 阻抗估算模式
-WAVEFORM_HOTKEY_AUTO_SCALE = "d"   # 启用自动纵轴缩放
-WAVEFORM_HOTKEY_FIXED_SCALE = "e"  # 固定纵轴量程
-WAVEFORM_HOTKEY_EYES_OPEN = "o"    # 标记睁眼 α 记录
-WAVEFORM_HOTKEY_EYES_CLOSED = "v"  # 标记闭眼 α 记录
-WAVEFORM_BUTTON_X_POSITIONS = (0.04, 0.16, 0.28, 0.40, 0.52)  # 五个波形窗口按钮在图窗中的横向位置（0–1）
+WAVEFORM_HOTKEY_NORMAL = "a"       # 正常采集快捷键；修改后需按新键切回 EEG 模式。
+WAVEFORM_HOTKEY_SELFTEST = "b"     # 自检模式快捷键；切换后显示下位机自检波形。
+WAVEFORM_HOTKEY_IMPEDANCE = "c"    # 阻抗模式快捷键；切换后按阻抗滤波参数显示信号。
+WAVEFORM_HOTKEY_AUTO_SCALE = "d"   # 自动缩放快捷键；启用后纵轴范围随信号幅值变化。
+WAVEFORM_HOTKEY_FIXED_SCALE = "e"  # 固定量程快捷键；启用后纵轴使用 FIXED_Y_LIMIT_UV。
+WAVEFORM_HOTKEY_EYES_OPEN = "o"    # 睁眼标记快捷键；写入 α 功率记录的状态列。
+WAVEFORM_HOTKEY_EYES_CLOSED = "v"  # 闭眼标记快捷键；写入 α 功率记录的状态列。
+WAVEFORM_BUTTON_X_POSITIONS = (0.04, 0.16, 0.28, 0.40, 0.52)  # 按钮横向归一化位置；改数值可移动按钮，范围 0–1。
 
 # v2.ino 的固定帧：AA 55 + 8 个 little-endian float32（伏特）+ 5A。
-HEADER = b"\xAA\x55"  # 二进制数据帧的两字节包头
-TAIL = 0x5A  # 二进制数据帧的单字节包尾
-FRAME_SIZE = 35  # 完整帧总长度：2 字节包头 + 32 字节载荷 + 1 字节包尾
-PAYLOAD_FORMAT = "<8f"  # 载荷格式：8 个 little-endian IEEE-754 float32，单位 V
+HEADER = b"\xAA\x55"  # 帧同步头；必须匹配固件，否则接收端无法找到帧起点。
+TAIL = 0x5A  # 帧结束标志；必须匹配固件，否则完整帧校验失败。
+FRAME_SIZE = 35  # 帧字节数；必须等于包头、载荷、包尾长度之和，否则解码失步。
+PAYLOAD_FORMAT = "<8f"  # 载荷解码格式；< 表示小端、8f 表示 8 个 float32，单位 V。
 
 # 下位机单字节模式命令
-CMD_CONTINUOUS = b"1"  # 请求下位机进入连续 EEG 采集模式
-CMD_IMPEDANCE = b"2"  # 请求下位机进入阻抗测量模式
-CMD_SELFTEST = b"3"  # 请求下位机进入内部自检信号模式
+CMD_CONTINUOUS = b"1"  # 连续采集命令；发送后下位机持续输出 EEG 帧。
+CMD_IMPEDANCE = b"2"  # 阻抗测量命令；发送后下位机输出电极阻抗激励数据。
+CMD_SELFTEST = b"3"  # 自检命令；发送后下位机输出内部测试信号。
 
 # 实时波形显示和滤波参数
-WINDOW_SECONDS = 10  # 绘图缓存显示的最长时长
-ANIMATION_INTERVAL_MS = 5  # Matplotlib 界面刷新间隔
-FILTER_LOW_HZ = 4.0  # 正常采集波形显示带通下限
-FILTER_HIGH_HZ = 20.0  # 正常采集波形显示带通上限
-BROADBAND_LOW_HZ = 1.0  # 自检/阻抗模式显示带通下限
-BROADBAND_HIGH_HZ = 40.0  # 自检/阻抗模式显示带通上限
-DISPLAY_SCALE = 1e6  # 固件单位 V，绘图/质量指标换算为 µV
-DISPLAY_UNIT = "µV"  # 波形纵轴单位
-FIXED_Y_LIMIT_UV = 30  # 固定量程的纵轴半幅
-MIN_PEAK_TO_PEAK = None  # 配置后启用低幅值质量提示，单位 µV
-MAX_PEAK_TO_PEAK = None  # 配置后启用高幅值质量提示，单位 µV
-CLIP_LEVEL = None  # 配置后启用削顶检测阈值，单位 µV
-CLIP_RATIO_LIMIT = 0.01  # 达到削顶阈值的样本比例告警门限
+WINDOW_SECONDS = 10  # 波形可视时间窗秒数；增大后显示历史更长但缓存与绘图负担增加。
+ANIMATION_INTERVAL_MS = 5  # 刷新间隔毫秒；减小可更频繁更新，但会增加 CPU/GPU 占用。
+FILTER_LOW_HZ = 4.0  # 正常采集带通下限 Hz；调高会去除更多低频成分。
+FILTER_HIGH_HZ = 20.0  # 正常采集带通上限 Hz；调低会去除更多高频成分。
+BROADBAND_LOW_HZ = 1.0  # 自检/阻抗显示带通下限 Hz；调高会抑制更慢的漂移。
+BROADBAND_HIGH_HZ = 40.0  # 自检/阻抗显示带通上限 Hz；调低会过滤更多高频噪声。
+DISPLAY_SCALE = 1e6  # V 到 µV 的显示倍率；改变后波形数值按比例放大或缩小。
+DISPLAY_UNIT = "µV"  # 波形纵轴单位标签；仅改变显示文字，不改变信号数据。
+FIXED_Y_LIMIT_UV = 30  # 固定纵轴半幅 µV；调大显示范围更宽、波形看起来更矮。
+MIN_PEAK_TO_PEAK = None  # 峰峰值下限 µV；设数值后低于它会提示信号幅值过小。
+MAX_PEAK_TO_PEAK = None  # 峰峰值上限 µV；设数值后高于它会提示信号幅值过大。
+CLIP_LEVEL = None  # 削顶阈值 µV；设数值后用于统计达到该幅值的样本比例。
+CLIP_RATIO_LIMIT = 0.01  # 削顶比例告警阈值；调低会更敏感地报告削顶。
 
 # α 功率记录参数（Welch PSD 积分）
-ALPHA_LOW_HZ = 8.0  # α 频带下限
-ALPHA_HIGH_HZ = 13.0  # α 频带上限
-ALPHA_WINDOW_SECONDS = 2.0  # 单次 Welch 功率计算窗口
-ALPHA_UPDATE_SECONDS = 0.5  # α 功率刷新间隔
-ALPHA_RECORD_SECONDS = 1.0  # α 记录采样间隔
-ALPHA_RECORD_DIRECTORY = "data_save"  # α CSV 保存目录（相对于项目根目录）
-ALPHA_RECORD_FILE_PREFIX = "alpha_comparison"  # α CSV 文件名前缀
+ALPHA_LOW_HZ = 8.0  # α 分析频带下限 Hz；调高会排除较低频的 α 成分。
+ALPHA_HIGH_HZ = 13.0  # α 分析频带上限 Hz；调低会排除较高频的 α 成分。
+ALPHA_WINDOW_SECONDS = 2.0  # Welch 分析窗秒数；调大频率分辨率更高但响应更慢。
+ALPHA_UPDATE_SECONDS = 0.5  # α 功率刷新间隔秒；调小显示更及时但计算更频繁。
+ALPHA_RECORD_SECONDS = 1.0  # CSV 记录间隔秒；调小会产生更密集的时间序列数据。
+ALPHA_RECORD_DIRECTORY = "data_save"  # CSV 输出目录；修改后记录文件写到新目录。
+ALPHA_RECORD_FILE_PREFIX = "alpha_comparison"  # CSV 文件名前缀；改变后新记录使用新的命名前缀。
 
 # v2.ino 阻抗模式 LOFF 设置：24 nA 峰值、31.2 Hz 激励
-LEADOFF_FREQUENCY_HZ = 31.2  # 阻抗估算所用 LOFF 激励频率，单位 Hz
-LEADOFF_CURRENT_PEAK_A = 24e-9  # LOFF 激励电流峰值，单位 A
-IMPEDANCE_ACTIVE_CHANNEL_INDICES = (1, 2, 3, 5, 6, 7)  # 当前阻抗激励：CH2–CH4、CH6–CH8
-IMPEDANCE_WINDOW_SECONDS = 4.0  # 阻抗估算至少需要的采样窗口时长
-IMPEDANCE_FILTER_LOW_HZ = 1.0  # 阻抗模式显示带通滤波下限，单位 Hz
-IMPEDANCE_FILTER_HIGH_HZ = 40.0  # 阻抗模式显示带通滤波上限，单位 Hz
+LEADOFF_FREQUENCY_HZ = 31.2  # LOFF 激励频率 Hz；应与固件一致，否则锁相阻抗估算偏差增大。
+LEADOFF_CURRENT_PEAK_A = 24e-9  # LOFF 峰值电流 A；直接影响由测得电压换算出的阻抗值。
+IMPEDANCE_ACTIVE_CHANNEL_INDICES = (1, 2, 3, 5, 6, 7)  # 参与阻抗激励的 0 起始通道索引；改动会改变测量电极。
+IMPEDANCE_WINDOW_SECONDS = 4.0  # 阻抗估算窗口秒；调大可增加拟合样本数但更新变慢。
+IMPEDANCE_FILTER_LOW_HZ = 1.0  # 阻抗显示带通下限 Hz；调高会抑制更多低频漂移。
+IMPEDANCE_FILTER_HIGH_HZ = 40.0  # 阻抗显示带通上限 Hz；需覆盖 LOFF 频率以观察激励成分。
 
 # 自检信号与判定阈值；样本单位由调用方指定为 mV
-SELF_TEST_PEAK_MV = 1.875  # 自检信号理论单边峰值，单位 mV
-SELF_TEST_P2P_MV = 2 * SELF_TEST_PEAK_MV  # 自检信号理论峰峰值，单位 mV
-P2P_TOLERANCE = 0.30  # 实测峰峰值相对理论值的最大允许偏差比例
-STD_MIN_MV = 0.4  # 自检时各通道标准差的最低允许值，单位 mV
-CHANNEL_SPREAD_MAX_MV = 0.8  # 自检时各通道峰峰值最大允许差异，单位 mV
-FREQ_MIN, FREQ_MAX = 0.3, 5.0  # 自检方波频率的允许范围，单位 Hz
-SELFTEST_SECONDS = 3.0  # 自检子命令默认采样时长，单位秒
-FIRST_FRAME_TIMEOUT = 15.0  # 切换模式后等待首个有效数据帧的最长时间，单位秒
-POST_CMD_DELAY = 0.4  # 发送模式命令后等待设备稳定的时间，单位秒
+SELF_TEST_PEAK_MV = 1.875  # 自检信号理论单边峰值 mV；用于计算理论峰峰值并判定幅值。
+SELF_TEST_P2P_MV = 2 * SELF_TEST_PEAK_MV  # 理论峰峰值 mV；随理论单边峰值同步改变。
+P2P_TOLERANCE = 0.30  # 峰峰值相对误差上限；调大判定更宽松，调小更严格。
+STD_MIN_MV = 0.4  # 标准差下限 mV；调高会更容易判定自检信号过弱。
+CHANNEL_SPREAD_MAX_MV = 0.8  # 各通道峰峰值差异上限 mV；调低会更严格地要求通道一致。
+FREQ_MIN, FREQ_MAX = 0.3, 5.0  # 方波频率允许范围 Hz；区间外的自检频率会被判为异常。
+SELFTEST_SECONDS = 3.0  # 自检采样时长秒；调大可多采样，但单次检查耗时更长。
+FIRST_FRAME_TIMEOUT = 15.0  # 等待首帧超时秒；调大可容忍更慢的设备启动。
+POST_CMD_DELAY = 0.4  # 命令后等待秒；调大给硬件更多切换时间，但操作响应更慢。
 
 # 连续采集判读阈值
-RAIL_V = 0.1875  # ADS1299 当前增益设置下的满量程电压，单位 V
-RAIL_RATIO = 0.95  # 达到满量程此比例时判为输入贴轨
-NOISE_STD_MIN_UV = 0.5  # 连续采集中标准差低于此值时提示信号过弱，单位 µV
-NOISE_STD_MAX_UV = 200.0  # 连续采集中标准差高于此值时提示噪声过大，单位 µV
-LINE_NOISE_WARN_RATIO = 0.30  # 50 Hz 能量占比告警门限
-CONTINUOUS_SECONDS = 5.0  # 连续采集子命令默认采样时长，单位秒
+RAIL_V = 0.1875  # ADS1299 当前增益下满量程 V；用于识别接近 ADC 电源轨的样本。
+RAIL_RATIO = 0.95  # 贴轨比例门限；调低会更早报告饱和，调高则只报告更接近满量程的信号。
+NOISE_STD_MIN_UV = 0.5  # 标准差下限 µV；调高会提高“信号过弱”告警敏感度。
+NOISE_STD_MAX_UV = 200.0  # 标准差上限 µV；调低会更容易报告噪声过大。
+LINE_NOISE_WARN_RATIO = 0.30  # 50 Hz 能量占比上限；调低会更敏感地报告工频干扰。
+CONTINUOUS_SECONDS = 5.0  # 连续采集检查时长秒；调大样本更多但检查完成更慢。
 
 # SSVEP 主程序和可选响应监视器参数
-SSVEP_DEFAULT_CHANNEL_MAPPING = (1, 2, 3, 5, 6, 7)  # CH2–CH4、CH6–CH8
-SSVEP_DATA_LENGTH = 20000  # Qt 串口线程环形缓存样本数
-SSVEP_UPDATE_INTERVAL_MS = 30  # 串口状态信号更新间隔
-SSVEP_NOTCH_FREQ_HZ = 50.0  # SSVEP 采集信号的陷波中心频率，单位 Hz
-SSVEP_NOTCH_QUALITY_FACTOR = 30  # 陷波器 Q 值，控制陷波带宽
-SSVEP_DISPLAY_REFRESH_RATE_HZ = 60.0  # 当前电脑显示刷新率；刺激计时器据此设置刷新间隔（Hz）
-SSVEP_TARGET_FREQUENCIES_HZ = (6, 6.67, 10, 8.57)  # 四个刺激目标频率，单位 Hz
-SSVEP_TRIAL_DURATION_SECONDS = 4  # 每轮刺激持续时间，单位秒
-SSVEP_TAIL_SECONDS = 0.14  # 刺激结束后继续等待 EEG 数据的时长，单位秒
-SSVEP_LATENCY_SECONDS = 0.5  # 跳过刺激开始后 0.5 秒，仅使用后续 EEG 数据进行识别
-SSVEP_WARMUP_TIMEOUT_SECONDS = 15.0  # 等待串口数据预热的最长时间，单位秒
-SSVEP_USE_SQUARE_WAVE = False  # True 使用方波调制，False 使用正弦调制
-SSVEP_ADAPTIVE_MIN_WINDOW_SECONDS = 1.0  # 开始在线识别前至少累计的数据时长
-SSVEP_ADAPTIVE_UPDATE_INTERVAL_SECONDS = 0.25  # 每累计多少新数据重新分类一次
+SSVEP_DEFAULT_CHANNEL_MAPPING = (1, 2, 3, 5, 6, 7)  # 默认使用 CH2–CH4、CH6–CH8；改索引会改变 FBCCA 输入通道。
+SSVEP_DATA_LENGTH = 20000  # 环形缓存容量样本；增大可保留更长历史但占用更多内存。
+SSVEP_UPDATE_INTERVAL_MS = 30  # 状态更新间隔 ms；减小更新更及时但 UI 信号更频繁。
+SSVEP_NOTCH_FREQ_HZ = 50.0  # 陷波中心频率 Hz；按当地电网频率设置以抑制工频干扰。
+SSVEP_NOTCH_QUALITY_FACTOR = 30  # 陷波 Q 值；调大陷波更窄，调小抑制频带更宽。
+SSVEP_DISPLAY_REFRESH_RATE_HZ = 165.0  # 刺激刷新目标 Hz；应匹配显示器刷新率以控制刺激时序。
+SSVEP_TARGET_FREQUENCIES_HZ = (6, 6.67, 10, 8.57)  # FBCCA 候选频率 Hz；改变后刺激类别和识别候选需同步。
+SSVEP_TRIAL_DURATION_SECONDS = 4  # 单轮刺激秒数；调大增加分析数据量但试次更长。
+SSVEP_TAIL_SECONDS = 0.14  # 试次后额外取数秒数；调大可收集更多结束阶段数据。
+SSVEP_LATENCY_SECONDS = 0.5  # 起始丢弃秒数；调大减少刺激瞬态但缩短识别数据窗。
+SSVEP_WARMUP_TIMEOUT_SECONDS = 15.0  # 串口预热超时秒；调大容忍设备更慢启动。
+SSVEP_USE_SQUARE_WAVE = False  # True 方波、False 正弦；改变刺激波形及谐波特征。
+STIMULUS_PARADIGM = "block"  # 默认使用方块闪烁；可通过 --paradigm 切换为牛顿环或圆形刺激。
+NEWTON_RING_RM = 5.3  # 牛顿环有效径向范围；边界外使用中灰。
+NEWTON_RING_GRID_STEP = 0.01  # 牛顿环参考网格步长；图像按显示区域尺寸采样。
+NEWTON_RING_C = 6.0  # 空间相位系数；灰度对比度由下方独立参数控制。
+NEWTON_RING_CONTRAST = 1.0  # 牛顿环对比度，限制在 0 到 1。
+NEWTON_RING_RADIUS_FRACTION = 0.44  # 刺激半径占目标区域短边比例。
+NEWTON_RING_MARKER_DIAMETER_FRACTION = 0.90  # 钢琴键内牛顿环直径占琴键短边比例。
+NEWTON_RING_PHASE_OFFSET = 0.0  # 牛顿环相位偏移，单位弧度。
+NEWTON_RING_REFRESH_RATE_HZ = SSVEP_DISPLAY_REFRESH_RATE_HZ  # 环形刺激离散帧的配置刷新率。
+SSVEP_ADAPTIVE_MIN_WINDOW_SECONDS = 1.0  # 在线分类最短数据窗秒；调大更稳但首次结果更迟。
+SSVEP_ADAPTIVE_UPDATE_INTERVAL_SECONDS = 0.25  # 分类更新间隔秒；调小更新更频繁、计算量更大。
+PIANO_BETA_WINDOW_SECONDS = 1.0  # Beta 模式 FBCCA 滑动窗秒数；调大更稳但响应更慢。
+PIANO_BETA_UPDATE_INTERVAL_SECONDS = 0.25  # Beta 模式分类更新间隔秒。
+PIANO_BETA_CONFIRMATIONS = 3  # 连续相同分类次数，达到后才将和弦送入延迟播放队列。
+PIANO_BETA_REFRACTORY_SECONDS = 0.5  # Beta 模式确认后的最短再次触发间隔秒。
+PIANO_BETA_AUDIO_DELAY_SECONDS = 0.5 # Beta 模式稳定识别后到音频触发的固定延迟秒数。
+
+# 钢琴块三范式对比采集参数（独立于 Beta 模式）。
+PIANO_COMPARE_WINDOW_SECONDS = 1.0  # 对比采集模式在线 FBCCA 窗口秒数。
+PIANO_COMPARE_UPDATE_INTERVAL_SECONDS = 0.25  # 对比采集模式在线判别间隔秒。
+PIANO_COMPARE_CAPTURE_INTERVAL_MS = 100  # 从串口环形缓存复制原始 EEG 的定时周期毫秒。
+PIANO_COMPARE_LATENCY_SECONDS = 0.14  # 离线评估每个白键试次时跳过的视觉起始延迟秒数。
+PIANO_COMPARE_TIME_WINDOWS_SECONDS = (1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0)  # 离线比较窗长秒数；每 0.25 秒递增。
+PIANO_COMPARE_DATA_DIRECTORY = "data_save/piano_compare"  # 对比采集 NPZ 数据保存目录。
+PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY = 20  # 三范式采集时每个白键的固定重复次数。
 
 # 钢琴键盘 SSVEP 独立演示参数
-PIANO_SSVEP_TARGET_FREQUENCIES_HZ = (6.0, 6.67, 7.5, 8.57, 9.0, 10.0, 11.0)  # C4–B4 对应频率，单位 Hz
-PIANO_DISPLAY_REFRESH_RATE_HZ = 60  # 钢琴刺激界面的帧率上限
-PIANO_CHORD_PROGRESSION = ("C", "F", "C", "F", "C", "G", "C", "C", "F", "C", "G", "C")  # 《小星星》伴奏和弦序列
-PIANO_MELODY_ENABLED = True  # 旋律默认开启，可单独关闭；和弦伴奏始终播放
-PIANO_ACCOMPANIMENT_GAIN = 0.45  # 分解和弦伴奏音量增益
-PIANO_MELODY_GAIN = 2  # 旋律音量增益
-PIANO_MELODY_MEASURES = (
-    ("C4", "C4", "G4", "G4"), ("A4", "A4", "G4", None),
-    ("F4", "F4", "E4", "E4"), ("D4", "D4", "C4", None),
-    ("G4", "G4", "F4", "F4"), ("E4", "E4", "D4", None),
-    ("G4", "G4", "F4", "F4"), ("E4", "E4", "D4", None),
-    ("C4", "C4", "G4", "G4"), ("A4", "A4", "G4", None),
-    ("F4", "F4", "E4", "E4"), ("D4", "D4", "C4", None),
-)  # 《小星星》右手旋律，None 表示该拍延音
+PIANO_SSVEP_TARGET_FREQUENCIES_HZ = (9.71, 10.31,11, 11.79, 12.69, 13.75, 15.0)  # C4–B4 七个白键依次对应的唯一刺激频率 Hz。
+PIANO_DISPLAY_REFRESH_RATE_HZ = 165  # 刺激循环帧率上限；需与显示器刷新率匹配以获得稳定帧时序。
+PIANO_MELODY_ENABLED = True  # True 默认播放旋律，False 默认静音；界面开关可单独控制。
+PIANO_ACCOMPANIMENT_GAIN = 1  # 分解和弦采样增益；调低伴奏更轻，调高伴奏更突出。
+PIANO_MELODY_GAIN = 2  # 旋律采样增益；调高旋律更响，过大可能导致音频削波失真。
 
 # FBCCA-SVM 对比实验参数
-SSVEP_SVM_ENABLED = False
-SSVEP_SVM_KERNEL = "rbf"
-SSVEP_SVM_C = 10.0
-SSVEP_SVM_GAMMA = "scale"
-SSVEP_SVM_CONFIDENCE_THRESHOLD = 0.0
-SSVEP_SVM_FEATURE_MODE = "fused"
-SSVEP_SVM_FEATURE_VERSION = 1
-SSVEP_SVM_MODEL_FILENAME = "ssvep_fbcca_svm.joblib"
-SSVEP_SVM_DATA_DIRECTORY = "data_save"
-SSVEP_SVM_DATA_FILENAME = "ssvep_training_data.npz"
-SSVEP_SVM_HOLDOUT_DATA_FILENAME = "ssvep_holdout_data.npz"
-SSVEP_SVM_TIME_WINDOWS_SECONDS = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5)
-SSVEP_SVM_CV_FOLDS = 5
-SSVEP_SVM_RANDOM_SEED = 20261110
-SSVEP_SVM_NUM_HARMONICS = 4
-SSVEP_SVM_NUM_FILTERBANKS = 4
-SSVEP_SVM_GRID_C = (0.1, 1.0, 10.0, 100.0)
-SSVEP_SVM_GRID_GAMMA = ("scale", 0.001, 0.01, 0.1, 1.0)
+SSVEP_SVM_ENABLED = False  # 是否启用 SVM 对比分类；True 时使用训练的 SVM 模型参与识别。
+SSVEP_SVM_KERNEL = "rbf"  # SVM 核函数；改变会改变非线性决策边界形状。
+SSVEP_SVM_C = 10.0  # SVM 正则化强度；调大更贴合训练数据但更易过拟合。
+SSVEP_SVM_GAMMA = "scale"  # RBF 核宽度；调大决策边界更局部，调小边界更平滑。
+SSVEP_SVM_CONFIDENCE_THRESHOLD = 0.0  # 最低置信度门限；调高会增加拒绝低置信度预测的次数。
+SSVEP_SVM_FEATURE_MODE = "fused"  # 特征组合模式；决定分类器读取哪类特征向量。
+SSVEP_SVM_FEATURE_VERSION = 1  # 特征格式版本；模型与数据集必须使用相同版本。
+SSVEP_SVM_MODEL_FILENAME = "ssvep_fbcca_svm.joblib"  # 模型文件名；修改后程序从新文件名加载模型。
+SSVEP_SVM_DATA_DIRECTORY = "data_save"  # 训练数据目录；修改后数据写入指定目录。
+SSVEP_SVM_DATA_FILENAME = "ssvep_training_data.npz"  # 训练集文件名；用于保存训练样本与标签。
+SSVEP_SVM_HOLDOUT_DATA_FILENAME = "ssvep_holdout_data.npz"  # 留出集文件名；用于独立评估模型表现。
+SSVEP_SVM_TIME_WINDOWS_SECONDS = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5)  # 评估时间窗秒数；增加较长窗口可比较延长观测的效果。
+SSVEP_SVM_CV_FOLDS = 5  # 交叉验证折数；增大评估更充分但训练计算时间增加。
+SSVEP_SVM_RANDOM_SEED = 20261110  # 随机种子；固定后数据划分和训练结果更易复现。
+SSVEP_SVM_NUM_HARMONICS = 4  # FBCCA 谐波数；增大可利用更多谐波但可能引入噪声。
+SSVEP_SVM_NUM_FILTERBANKS = 4  # 滤波子带数；改变会影响 FBCCA 特征维度与频带覆盖。
+SSVEP_SVM_GRID_C = (0.1, 1.0, 10.0, 100.0)  # 搜索的 C 候选值；加入更大/更小值可扩展正则化搜索范围。
+SSVEP_SVM_GRID_GAMMA = ("scale", 0.001, 0.01, 0.1, 1.0)  # 搜索的 gamma 候选值；决定交叉验证尝试的核宽度范围。

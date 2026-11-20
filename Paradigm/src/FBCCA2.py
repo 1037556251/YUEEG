@@ -22,10 +22,10 @@ def filterbank(eeg, samp_rate, num_fbs):
     # 设计陷波滤波器
     f0 = 50
     q = 30
-    high_pass = 40
+    high_pass = 45
     # 目标基频最低为 6 Hz；首子带必须低于该频率，后续子带逐步提高下限。
     # passband = [4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
-    passband = [4,6.5,7,8]
+    passband = [9,14,45]
 
     notch_b, notch_a = signal.iircomb(f0, q, ftype='notch', fs=samp_rate)
     eeg = signal.filtfilt(notch_b, notch_a, eeg)

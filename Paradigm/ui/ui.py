@@ -1,5 +1,5 @@
 
-"""SSVEP 检测界面：4 个刺激目标 + 识别结果（频率 / 分数）。
+"""SSVEP 检测与钢琴模式 EEG 控制界面。
 
 只负责搭控件，闪烁与识别逻辑在 ssvep.SSVEPApp。
 """
@@ -8,7 +8,9 @@ import serial.tools.list_ports
 from pathlib import Path
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QColor, QFont, QIcon, QPainter
+import numpy as np
+
+from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter
 from PyQt5.QtWidgets import (
     QComboBox,
     QGridLayout,
@@ -18,6 +20,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from config import PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
 
 BACKGROUND = "#101317"
 PANEL = "#1B2027"
@@ -32,8 +35,11 @@ class ColorButton(QPushButton):
     def __init__(self, initial_color, parent=None):
         super().__init__(parent)
         self._button_color = QColor(initial_color)
+        self._ring_phase = 0.0
+        self._stimulus_image = None
 
     def changeColor(self, new_color):
+        self._stimulus_image = None
         if isinstance(new_color, (int, float)):
             shade = max(0, min(255, int(new_color)))
             self._button_color = QColor(shade, shade, shade)
@@ -41,20 +47,42 @@ class ColorButton(QPushButton):
             self._button_color = QColor(new_color)
         self.update()
 
+    def setStimulusFrame(self, frame):
+        """设置牛顿环灰度帧；原有 changeColor 绘制路径保持不变。"""
+        image = np.ascontiguousarray(frame, dtype=np.uint8)
+        height, width = image.shape
+        self._stimulus_image = QImage(
+            image.data, width, height, width, QImage.Format_Grayscale8
+        ).copy()
+        self.update()
+
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(self._button_color)
-        painter.drawRoundedRect(self.rect(), 12, 12)
+        if self._stimulus_image is None:
+            painter.setBrush(self._button_color)
+            painter.drawRoundedRect(self.rect(), 12, 12)
+        else:
+            painter.setPen(Qt.NoPen)
+            painter.drawImage(self.rect(), self._stimulus_image)
         painter.setPen(QColor("#101317"))
         painter.setFont(self.font())
         painter.drawText(self.rect(), Qt.AlignCenter, self.text())
 
 
 def initUI(self, with_monitor=False):
-    """按 4 个目标搭建界面（调用方是 SSVEPApp 实例）。"""
-    self.setWindowTitle("YuEEG · SSVEP 检测（4 目标）")
+    """按当前目标数量搭建 SSVEP 界面。"""
+    target_count = len(self.target_frequencies())
+    is_piano = bool(getattr(self, "piano_mode", False))
+    is_piano_beta = bool(getattr(self, "beta_mode", False))
+    is_piano_compare = bool(getattr(self, "piano_compare_mode", False))
+    self.setWindowTitle(
+        "YuEEG · 钢琴块三范式对比采集" if is_piano_compare else
+        "YuEEG · 钢琴块 Beta（连续识别）" if is_piano_beta else
+        "YuEEG · 钢琴块 SSVEP（曲谱根音）" if is_piano
+        else "YuEEG · SSVEP 检测（{} 目标）".format(target_count)
+    )
     self.setWindowIcon(QIcon(str(WINDOW_ICON)))
     self.resize(720, 820)
     self.setStyleSheet(
@@ -92,6 +120,15 @@ def initUI(self, with_monitor=False):
     )
     self.btnRefresh.clicked.connect(lambda: refresh_serial_ports(self))
 
+    self.comboParadigm = QComboBox()
+    self.comboParadigm.addItem("方块闪烁刺激", "block")
+    self.comboParadigm.addItem("牛顿环收缩/扩张", "ring")
+    self.comboParadigm.addItem("圆形加八点刺激", "circles")
+    self.comboParadigm.setCurrentIndex(
+        max(0, self.comboParadigm.findData(getattr(self, "paradigm", "block")))
+    )
+    self.comboParadigm.setToolTip("选择视觉刺激范式；识别目标与频率映射保持不变")
+
     self.buttonAbove = QPushButton("开始")
     self.buttonAbove.setCursor(Qt.PointingHandCursor)
     self.buttonAbove.setMinimumWidth(130)
@@ -120,20 +157,28 @@ def initUI(self, with_monitor=False):
     self.buttonTraining = QPushButton("训练采集：关闭")
     self.buttonTraining.setCheckable(True)
     self.buttonTraining.setCursor(Qt.PointingHandCursor)
+    if is_piano:
+        self.buttonMode.hide()
+        self.buttonTraining.hide()
     self.comboTrainingTarget = QComboBox()
     for target_index, target_frequency in enumerate(self.target_frequencies()):
         self.comboTrainingTarget.addItem(
-            "注视 F{} ({:.2f} Hz)".format(target_index + 1, target_frequency),
+            "注视 {} ({:.2f} Hz)".format(self.target_labels()[target_index], target_frequency),
             target_index,
         )
     self.comboTrainingTarget.setEnabled(False)
+    if is_piano:
+        self.comboTrainingTarget.hide()
     self.comboTrainingSplit = QComboBox()
     self.comboTrainingSplit.addItem("训练集", "train")
     self.comboTrainingSplit.addItem("留出测试集", "holdout")
     self.comboTrainingSplit.setEnabled(False)
+    if is_piano:
+        self.comboTrainingSplit.hide()
 
     top.addWidget(self.comboPort)
     top.addWidget(self.btnRefresh)
+    top.addWidget(self.comboParadigm)
     top.addWidget(self.labelStatus, 1)
     top.addWidget(self.buttonMode)
     top.addWidget(self.comboTrainingTarget)
@@ -143,13 +188,13 @@ def initUI(self, with_monitor=False):
     top.addWidget(self.buttonAbove)
     root.addLayout(top)
 
-    # ---------- 中部：4 个刺激目标 ----------
+    # ---------- 中部：刺激目标 ----------
     stimulus_area = QWidget(self)
     grid = QGridLayout(stimulus_area)
     grid.setContentsMargins(10, 8, 10, 8)
     grid.setHorizontalSpacing(26 if with_monitor else 36)
     grid.setVerticalSpacing(22 if with_monitor else 36)
-    # 两种模式都把刺激位放在显示区域四角，中央保留间隔。
+    # 钢琴模式隐藏刺激网格；标准模式沿用四角布局。
     grid.setColumnStretch(0, 1)
     grid.setColumnStretch(1, 1)
     grid.setColumnStretch(2, 1)
@@ -163,9 +208,13 @@ def initUI(self, with_monitor=False):
         grid.addWidget(self._monitor_container, 1, 1)
 
     frequencies = self.target_frequencies()
+    labels = self.target_labels()
+    positions = ((0, 0), (0, 2), (2, 1)) if len(frequencies) == 3 else (
+        (0, 0), (0, 2), (2, 0), (2, 2)
+    )
     for index, frequency in enumerate(frequencies):
         button = ColorButton("white", self)
-        button.setText("F{}\n{:.2f} Hz".format(index + 1, frequency))
+        button.setText("{}\n{:.2f} Hz".format(labels[index], frequency))
         font = QFont("微软雅黑", 20)
         font.setBold(True)
         button.setFont(font)
@@ -173,10 +222,76 @@ def initUI(self, with_monitor=False):
         button.setFixedSize(180, 90)
         button.setFocusPolicy(Qt.NoFocus)
         self.buttons.append(button)
-        corner_positions = ((0, 0), (0, 2), (2, 0), (2, 2))
-        grid.addWidget(button, *corner_positions[index])
+        grid.addWidget(button, *positions[index])
 
-    root.addWidget(stimulus_area, 1)
+    if is_piano:
+        # 钢琴模式不显示未加入主布局的 SSVEP 刺激网格，防止它浮在窗口左上角。
+        stimulus_area.hide()
+        # 钢琴原界面使用独立窗口；此窗口集中放串口、阻抗和 EEG 识别控制。
+        piano_info = QWidget(self)
+        piano_info.setStyleSheet("background: {}; border-radius: 14px;".format(PANEL))
+        piano_info_layout = QVBoxLayout(piano_info)
+        piano_info_layout.setContentsMargins(24, 24, 24, 24)
+        piano_info_layout.setSpacing(12)
+        piano_title = QLabel(
+            "钢琴块三范式对比采集控制台" if is_piano_compare else
+            "钢琴块 Beta 实验控制台" if is_piano_beta else "钢琴块实验控制台"
+        )
+        self._piano_title_label = piano_title
+        piano_title.setStyleSheet("font-size: 24px; font-weight: bold;")
+        piano_help = QLabel(
+            "七个白键按顺序各采集 {} 次；每按一次空格采集一次，不因识别错误重采。"
+            "请分别运行方块、牛顿环和圆形加八点三种范式。程序会记录 EEG 与滑窗判断。"
+            .format(PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY)
+            if is_piano_compare else
+            "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
+            "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
+            if is_piano_beta else
+            "钢琴键盘与曲谱在独立窗口中显示。请在钢琴窗口导入曲谱；\n"
+            "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
+        )
+        piano_help.setWordWrap(True)
+        self._piano_help_label = piano_help
+        piano_help.setStyleSheet("color: #C9D3E0; font-size: 16px;")
+        self.buttonBetaMode = QPushButton(
+            "连续识别引擎（对比采集）" if is_piano_compare else
+            "Beta 模式：已开启" if is_piano_beta else "启用 Beta 模式"
+        )
+        self.buttonBetaMode.setCheckable(True)
+        self.buttonBetaMode.setChecked(is_piano_beta and not is_piano_compare)
+        self.buttonBetaMode.setMinimumHeight(48)
+        self.buttonBetaMode.setStyleSheet(
+            "QPushButton { background: #33434A; border: 1px solid #4CC2C4; "
+            "border-radius: 8px; padding: 8px 16px; font-size: 16px; }"
+            "QPushButton:checked { background: #2F6F63; }"
+            "QPushButton:disabled { background: #3A3A3A; color: #999999; }"
+        )
+        self.buttonBetaMode.setEnabled(not is_piano_compare)
+        self.buttonCompareMode = QPushButton(
+            "三范式对比采集：已开启" if is_piano_compare else "启用三范式对比采集"
+        )
+        self.buttonCompareMode.setCheckable(True)
+        self.buttonCompareMode.setChecked(is_piano_compare)
+        self.buttonCompareMode.setMinimumHeight(48)
+        self.buttonCompareMode.setStyleSheet(
+            "QPushButton { background: #33434A; border: 1px solid #4CC2C4; "
+            "border-radius: 8px; padding: 8px 16px; font-size: 16px; }"
+            "QPushButton:checked { background: #2F6F63; }"
+            "QPushButton:disabled { background: #3A3A3A; color: #999999; }"
+        )
+        self.buttonCompareMode.setToolTip(
+            "C4 至 B4 七个白键依次各采集 {} 次；每种视觉范式单独运行一轮".format(
+                PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
+            )
+        )
+        piano_info_layout.addWidget(piano_title)
+        piano_info_layout.addWidget(piano_help)
+        piano_info_layout.addWidget(self.buttonBetaMode)
+        piano_info_layout.addWidget(self.buttonCompareMode)
+        piano_info_layout.addStretch(1)
+        root.addWidget(piano_info, 1)
+    else:
+        root.addWidget(stimulus_area, 1)
 
     # ---------- 底部：识别结果 ----------
     result_panel = QWidget()
