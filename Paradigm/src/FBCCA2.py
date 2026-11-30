@@ -10,28 +10,45 @@ from scipy.linalg import svd
 import math
 from scipy import signal
 from src.paths import resource_path, user_data_dir
+from config import (
+    FBCCA_NUM_FILTERBANKS, FBCCA_NUM_HARMONICS, FBCCA_SUB_BANDS_HZ,
+)
 
 # EEG 按伏特输入。1e-16 V^2 对应 0.01 µV RMS，过滤掉数值常量残差，
 # 同时允许真实 EEG 常见的微伏量级信号通过。
 EEG_MIN_VARIANCE_V2 = 1e-16
 
 
-def filterbank(eeg, samp_rate, num_fbs):
+def filterbank(eeg, samp_rate, num_fbs=None, sub_bands_hz=None):
     """把 EEG 拆成多个子带（原 src/filterbank.py，唯一调用者就是本模块）。"""
+    bands = tuple(FBCCA_SUB_BANDS_HZ if sub_bands_hz is None else sub_bands_hz)
+    if num_fbs is None:
+        num_fbs = FBCCA_NUM_FILTERBANKS
+    if (not isinstance(num_fbs, (int, np.integer)) or
+            not 1 <= num_fbs <= len(bands)):
+        raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
+    bands = bands[:num_fbs]
     y = []
     # 设计陷波滤波器
     f0 = 50
     q = 30
-    high_pass = 45
-    # 目标基频最低为 6 Hz；首子带必须低于该频率，后续子带逐步提高下限。
-    # passband = [4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
-    passband = [9,14,45]
-
     notch_b, notch_a = signal.iircomb(f0, q, ftype='notch', fs=samp_rate)
     eeg = signal.filtfilt(notch_b, notch_a, eeg)
 
-    for fb_i in range(num_fbs):
-        [N, Wn] = signal.cheb1ord([passband[fb_i], high_pass], [passband[fb_i]-2, high_pass + 10], 3, 40, fs=samp_rate)
+    nyquist = float(samp_rate) / 2.0
+    for low_hz, high_hz in bands:
+        low_hz = float(low_hz)
+        high_hz = float(high_hz)
+        if not (0 < low_hz < high_hz < nyquist):
+            raise ValueError("FBCCA 子带必须满足 0 < 低截止 < 高截止 < 奈奎斯特频率")
+        stop_low_hz = max(0.1, low_hz - 2.0)
+        stop_high_hz = min(nyquist - 0.1, high_hz + 10.0)
+        if not stop_low_hz < low_hz < high_hz < stop_high_hz:
+            raise ValueError("FBCCA 子带无法建立有效的 Chebyshev 过渡带")
+        [N, Wn] = signal.cheb1ord(
+            [low_hz, high_hz], [stop_low_hz, stop_high_hz], 3, 40,
+            fs=samp_rate,
+        )
         [B, A] = signal.cheby1(N, 0.5, Wn, 'bandpass', fs=samp_rate)
         y.append(signal.filtfilt(B, A, eeg))
 
@@ -150,7 +167,7 @@ def downsample(data, original_fs, target_fs):
     return resample_poly(data, ratio.numerator, ratio.denominator, axis=1)
 
 
-def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
+def fbcca_realtime(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
     target_fs =500 # 算法参考采样率
     data = np.asarray(data, dtype=np.float64)
     frequencies = np.asarray(list_freqs, dtype=np.float64)
@@ -166,10 +183,15 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
         raise ValueError("候选刺激频率必须是非空有限数值序列")
     if np.any(frequencies <= 0):
         raise ValueError("候选刺激频率必须大于 0")
+    if num_harms is None:
+        num_harms = FBCCA_NUM_HARMONICS
     if not isinstance(num_harms, (int, np.integer)) or num_harms < 1:
         raise ValueError("谐波数量必须是正整数")
-    if not isinstance(num_fbs, (int, np.integer)) or not 1 <= num_fbs <= 10:
-        raise ValueError("滤波器组数量必须在 1 到 10 之间")
+    if num_fbs is None:
+        num_fbs = FBCCA_NUM_FILTERBANKS
+    if (not isinstance(num_fbs, (int, np.integer)) or
+            not 1 <= num_fbs <= len(FBCCA_SUB_BANDS_HZ)):
+        raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
     if not np.isfinite(org_fs) or org_fs <= 0:
         raise ValueError("原始采样率必须是正数")
     if np.max(frequencies) * num_harms >= target_fs / 2:
@@ -184,7 +206,7 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
     y_ref = cca_reference(frequencies, target_fs, data.shape[1], num_harms)
     r = np.full((num_fbs, len(frequencies)), np.nan, dtype=np.float64)
 
-    fbdata = filterbank(data, target_fs, num_fbs)
+    fbdata = filterbank(data, target_fs, num_fbs, FBCCA_SUB_BANDS_HZ)
 
     for fb_i in range(num_fbs):
         testdata = fbdata[fb_i]
@@ -202,15 +224,11 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
         raise ValueError("所有候选频率的 CCA 计算均失败")
 
     result = int(valid_indices[np.argmax(rho[valid_indices])])
-    top_k = min(3, valid_indices.size)
-    top_indices = valid_indices[np.argsort(rho[valid_indices])[-top_k:][::-1]]
-    for rank, index in enumerate(top_indices):
-        print(f"第{rank}，{frequencies[index]}Hz")
     # 返回 FBCCA 加权分数（sum(w*rho^2)），不是单个相关系数。
     return result, float(rho[result])
 
 
-def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
+def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
     """返回 FBCCA 预测索引、融合分数向量和各子带分数矩阵。"""
     target_fs = 500
     data = np.asarray(data, dtype=np.float64)
@@ -227,10 +245,15 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
         raise ValueError("候选刺激频率必须是非空有限数值序列")
     if np.any(frequencies <= 0):
         raise ValueError("候选刺激频率必须大于 0")
+    if num_harms is None:
+        num_harms = FBCCA_NUM_HARMONICS
     if not isinstance(num_harms, (int, np.integer)) or num_harms < 1:
         raise ValueError("谐波数量必须是正整数")
-    if not isinstance(num_fbs, (int, np.integer)) or not 1 <= num_fbs <= 10:
-        raise ValueError("滤波器组数量必须在 1 到 10 之间")
+    if num_fbs is None:
+        num_fbs = FBCCA_NUM_FILTERBANKS
+    if (not isinstance(num_fbs, (int, np.integer)) or
+            not 1 <= num_fbs <= len(FBCCA_SUB_BANDS_HZ)):
+        raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
     if not np.isfinite(org_fs) or org_fs <= 0:
         raise ValueError("原始采样率必须是正数")
     if np.max(frequencies) * num_harms >= target_fs / 2:
@@ -243,7 +266,7 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
     weights = np.asarray([math.pow(i, -1.25) + 0.25 for i in range(1, num_fbs + 1)])
     references = cca_reference(frequencies, target_fs, data.shape[1], num_harms)
     subband_scores = np.full((num_fbs, len(frequencies)), np.nan, dtype=np.float64)
-    filtered = filterbank(data, target_fs, num_fbs)
+    filtered = filterbank(data, target_fs, num_fbs, FBCCA_SUB_BANDS_HZ)
     for band_index in range(num_fbs):
         _, scores = my_cca(filtered[band_index], references)
         subband_scores[band_index] = scores
@@ -255,6 +278,72 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=3, num_fbs=3):
         raise ValueError("所有候选频率的 CCA 计算均失败")
     result = int(valid_indices[np.argmax(fused_scores[valid_indices])])
     return result, fused_scores, subband_scores
+
+
+def jfpm_realtime(data, list_freqs, org_fs, phases_rad,
+                  num_harms=None, num_fbs=None):
+    """实验性相位敏感 CCA：每个目标用固定相位的单路谐波参考。"""
+    data = np.asarray(data, dtype=np.float64)
+    frequencies = np.asarray(list_freqs, dtype=np.float64)
+    phases = np.asarray(phases_rad, dtype=np.float64)
+    target_fs = 500
+    num_harms = FBCCA_NUM_HARMONICS if num_harms is None else num_harms
+    num_fbs = FBCCA_NUM_FILTERBANKS if num_fbs is None else num_fbs
+    if (not isinstance(num_fbs, (int, np.integer)) or
+            not 1 <= num_fbs <= len(FBCCA_SUB_BANDS_HZ)):
+        raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
+    if (frequencies.ndim != 1 or phases.shape != frequencies.shape or
+            frequencies.size == 0 or not np.isfinite(frequencies).all() or
+            not np.isfinite(phases).all()):
+        raise ValueError("JFPM 频率与初相配置必须等长且为有限数值")
+    if (not isinstance(num_harms, (int, np.integer)) or num_harms < 1 or
+            np.any(frequencies <= 0) or
+            np.max(frequencies) * num_harms >= target_fs / 2):
+        raise ValueError("JFPM 频率或谐波超出奈奎斯特范围")
+    if (data.ndim != 2 or data.shape[0] == 0 or data.shape[1] < 128 or
+            not np.isfinite(data).all()):
+        raise ValueError("JFPM 输入必须是至少 128 点的有限二维 EEG 数据")
+    if np.any(np.var(data - np.mean(data, axis=1, keepdims=True), axis=1) < EEG_MIN_VARIANCE_V2):
+        raise ValueError("EEG 信号包含方差低于 1e-16 V^2 的常量或退化通道")
+    if org_fs != target_fs:
+        data = downsample(data, original_fs=org_fs, target_fs=target_fs)
+    if data.shape[1] < 128:
+        raise ValueError("重采样后的 EEG 数据过短，至少需要 128 个采样点")
+
+    time_axis = np.arange(data.shape[1], dtype=np.float64) / target_fs
+    references = np.empty((frequencies.size, 1, data.shape[1]), dtype=np.float64)
+    for index, (frequency, phase) in enumerate(zip(frequencies, phases)):
+        references[index, 0] = sum(
+            np.sin(2 * np.pi * harmonic * frequency * time_axis + harmonic * phase)
+            / harmonic
+            for harmonic in range(1, num_harms + 1)
+        )
+
+    filtered = filterbank(data, target_fs, num_fbs)
+    weights = np.asarray([
+        math.pow(index, -1.25) + 0.25 for index in range(1, num_fbs + 1)
+    ])
+    scores = np.zeros(frequencies.size, dtype=np.float64)
+    for band_index, band_data in enumerate(filtered):
+        centered = band_data - np.mean(band_data, axis=1, keepdims=True)
+        centered_reference = references[:, 0, :]
+        centered_reference = centered_reference - np.mean(
+            centered_reference, axis=1, keepdims=True
+        )
+        numerator = centered @ centered_reference.T
+        denominator = (
+            np.linalg.norm(centered, axis=1)[:, None] *
+            np.linalg.norm(centered_reference, axis=1)[None, :]
+        )
+        correlations = np.divide(
+            numerator, denominator, out=np.zeros_like(numerator),
+            where=denominator > 0,
+        )
+        scores += weights[band_index] * np.max(correlations, axis=0)
+    if not np.isfinite(scores).all():
+        raise ValueError("JFPM 相位相关计算失败")
+    result = int(np.argmax(scores))
+    return result, float(scores[result])
 
 
 def my_cca(input_x, input_y):
@@ -319,6 +408,6 @@ if __name__ == "__main__":
             data_path = resource_path("data_save", filename)
         eeg_data = np.load(data_path)
         eeg_data = np.array([eeg_data[i - 1] for i in channel])
-        result, score = fbcca_realtime(eeg_data, freqlist, 250, num_harms=3, num_fbs=5)
+        result, score = fbcca_realtime(eeg_data, freqlist, 250)
         # print(result, score)
         print(f"频率为：{freqlist[result]}Hz, 实际为:{item}Hz, 得分：{score}")

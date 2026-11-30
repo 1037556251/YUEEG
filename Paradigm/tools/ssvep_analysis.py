@@ -26,7 +26,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
 import config
-from src.FBCCA2 import fbcca_realtime_features
+from src.FBCCA2 import fbcca_realtime, fbcca_realtime_features
 from src.svm_classifier import SSVEPClassifier
 
 
@@ -412,7 +412,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import config
-from src.FBCCA2 import fbcca_realtime, jfpm_realtime
+from src.FBCCA2 import fbcca_realtime
 
 
 PARADIGMS = ("block", "ring", "circles")
@@ -442,10 +442,10 @@ def discover_run_paths(data_directory, session_id=None):
         if session_key not in files_by_session:
             available = sorted(
                 key for key, runs in files_by_session.items()
-                if sum(bool(runs.get(paradigm)) for paradigm in PARADIGMS) >= 2
+                if sum(bool(runs.get(paradigm)) for paradigm in PARADIGMS) >= 1
             )
             raise ValueError(
-                "找不到会话 {!r} 的至少两种范式文件。可用会话：{}".format(
+                "找不到会话 {!r} 的范式文件。可用会话：{}".format(
                     session_id, "、".join(available) if available else "无"
                 )
             )
@@ -453,11 +453,11 @@ def discover_run_paths(data_directory, session_id=None):
     else:
         available_sessions = sorted(
             key for key, runs in files_by_session.items()
-            if sum(bool(runs.get(paradigm)) for paradigm in PARADIGMS) >= 2
+            if sum(bool(runs.get(paradigm)) for paradigm in PARADIGMS) >= 1
         )
         if len(available_sessions) != 1:
             raise ValueError(
-                "需要恰好一组至少包含两种范式的会话；找到 {} 组：{}。"
+                "需要恰好一组含范式数据的会话；找到 {} 组：{}。"
                 "请用 --session 会话编号选择。".format(
                     len(available_sessions),
                     "、".join(available_sessions) if available_sessions else "无",
@@ -632,8 +632,8 @@ def create_output_directory(results_directory, folder_name):
 
 def compare_runs(run_paths, output_prefix):
     paradigms = tuple(paradigm for paradigm in PARADIGMS if paradigm in run_paths)
-    if len(paradigms) < 2:
-        raise ValueError("至少需要两种范式的数据才能进行比较")
+    if not paradigms:
+        raise ValueError("没有可分析的范式数据")
     runs = {
         paradigm: load_run(run_paths[paradigm], paradigm)
         for paradigm in paradigms
@@ -665,9 +665,14 @@ def compare_runs(run_paths, output_prefix):
     summary_rows = []
     weighted_detail_rows = []
     weighted_summary_rows = []
-    weighted_values = (5, 7, 9, 10, 11, 12, 13, 15, 18)
-    if len(time_windows) != len(weighted_values) or time_windows[-1] > 3.0:
-        raise ValueError("加权判断模式要求配置 1.00–3.00 秒共九个窗口")
+    original_weights = (5, 7, 9, 10, 11, 12, 13, 15, 18)
+    if not time_windows or time_windows[-1] > 3.0:
+        raise ValueError("加权判断模式要求配置有效且不超过 3 秒的观察窗口")
+    selected_weights = original_weights[-len(time_windows):]
+    weight_scale = 100.0 / sum(selected_weights)
+    weighted_values = [int(round(value * weight_scale))
+                       for value in selected_weights]
+    weighted_values[-1] += 100 - sum(weighted_values)
 
     for window_seconds in time_windows:
         window_samples = int(round(window_seconds * sample_rate))
@@ -676,7 +681,7 @@ def compare_runs(run_paths, output_prefix):
             (latency_seconds + window_seconds) / update_seconds
         ) * update_seconds
         for paradigm, run in runs.items():
-          for algorithm in ("FBCCA", "JFPM"):
+          for algorithm in ("FBCCA",):
             predictions = []
             for epoch in run["epochs"]:
                 if (epoch["true_index"] is None or
@@ -693,18 +698,10 @@ def compare_runs(run_paths, output_prefix):
                             paradigm, epoch.get("trial_id")
                         )
                     )
-                if algorithm == "JFPM":
-                    phases = (np.arange(len(frequencies)) * 0.5 * np.pi
-                              + 2 * np.pi * frequencies * latency_seconds)
-                    predicted_index, score = jfpm_realtime(
-                        eeg, frequencies, sample_rate, phases,
-                        num_harms=config.PIANO_SSVEP_NUM_HARMONICS, num_fbs=4
-                    )
-                else:
-                    predicted_index, score = fbcca_realtime(
-                        eeg, frequencies, sample_rate,
-                        num_harms=config.PIANO_SSVEP_NUM_HARMONICS
-                    )
+                predicted_index, score = fbcca_realtime(
+                    eeg, frequencies, sample_rate,
+                    num_harms=config.PIANO_SSVEP_NUM_HARMONICS
+                )
                 predicted_index = int(predicted_index)
                 true_index = int(epoch["true_index"])
                 correct = predicted_index == true_index
@@ -774,27 +771,27 @@ def compare_runs(run_paths, output_prefix):
             np.zeros((target_count, target_count + 1), dtype=np.int64)
             for _ in range(single_window_count)
         ]
-        for algorithm in ("FBCCA", "JFPM")
+        for algorithm in ("FBCCA",)
         for paradigm in paradigms
     }
     first_triple_correct_counts = {
         (algorithm, paradigm): np.zeros(target_count, dtype=np.int64)
-        for algorithm in ("FBCCA", "JFPM")
+        for algorithm in ("FBCCA",)
         for paradigm in paradigms
     }
     first_triple_sample_counts = {
         (algorithm, paradigm): np.zeros(target_count, dtype=np.int64)
-        for algorithm in ("FBCCA", "JFPM")
+        for algorithm in ("FBCCA",)
         for paradigm in paradigms
     }
     single_job = 0
-    single_job_count = len(runs) * 2
+    single_job_count = len(runs)
     for paradigm, run in runs.items():
         target_epochs = [
             epoch for epoch in run["epochs"]
             if epoch["true_index"] is not None
         ]
-        for algorithm in ("FBCCA", "JFPM"):
+        for algorithm in ("FBCCA",):
             single_job += 1
             print(
                 "单次识别准确率 {}/{}：{} / {}".format(
@@ -812,7 +809,6 @@ def compare_runs(run_paths, output_prefix):
                         )
                     true_index = int(epoch["true_index"])
                     first_triple_sample_counts[(algorithm, paradigm)][true_index] += 1
-                    trial_predictions = []
                     for single_index, single_start in enumerate(single_starts):
                         window_start = (
                             int(epoch["start_index"])
@@ -824,7 +820,6 @@ def compare_runs(run_paths, output_prefix):
                             single_prediction_counts[(algorithm, paradigm)][single_index][
                                 true_index, -1
                             ] += 1
-                            trial_predictions.append(None)
                             continue
                         offset = window_start - int(
                             run["metadata"]["sample_start_index"]
@@ -834,36 +829,46 @@ def compare_runs(run_paths, output_prefix):
                             single_prediction_counts[(algorithm, paradigm)][single_index][
                                 true_index, -1
                             ] += 1
-                            trial_predictions.append(None)
                             continue
-                        if algorithm == "JFPM":
-                            elapsed_seconds = latency_seconds + single_start
-                            phases = (
-                                np.arange(len(frequencies)) * 0.5 * np.pi
-                                + 2 * np.pi * frequencies * elapsed_seconds
-                            )
-                            prediction, _ = jfpm_realtime(
-                                eeg, frequencies, sample_rate, phases,
-                                num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-                                num_fbs=4,
-                            )
-                        else:
-                            prediction, _ = fbcca_realtime(
-                                eeg, frequencies, sample_rate,
-                                num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-                            )
+                        prediction, _ = fbcca_realtime(
+                            eeg, frequencies, sample_rate,
+                            num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                        )
                         prediction = int(prediction)
                         column = prediction if 0 <= prediction < target_count else -1
-                        trial_predictions.append(
-                            prediction if 0 <= prediction < target_count else None
-                        )
                         single_prediction_counts[(algorithm, paradigm)][single_index][
                             true_index, column
                         ] += 1
+                    seed_window = time_windows[0] - update_seconds
+                    cumulative_predictions = []
+                    for cumulative_seconds in (seed_window,) + time_windows:
+                        cumulative_samples = int(round(
+                            cumulative_seconds * sample_rate
+                        ))
+                        start_index = int(epoch["start_index"]) + latency_samples
+                        end_index = start_index + cumulative_samples
+                        if end_index > int(epoch["end_index"]):
+                            cumulative_predictions.append(None)
+                            continue
+                        offset = start_index - int(
+                            run["metadata"]["sample_start_index"]
+                        )
+                        eeg = run["eeg"][:, offset:offset + cumulative_samples]
+                        if eeg.shape[1] != cumulative_samples:
+                            cumulative_predictions.append(None)
+                            continue
+                        prediction, _ = fbcca_realtime(
+                            eeg, frequencies, sample_rate,
+                            num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                        )
+                        prediction = int(prediction)
+                        cumulative_predictions.append(
+                            prediction if 0 <= prediction < target_count else None
+                        )
                     previous_prediction = None
                     consecutive_count = 0
                     first_triple_prediction = None
-                    for prediction in trial_predictions:
+                    for prediction in cumulative_predictions:
                         if prediction is None:
                             previous_prediction = None
                             consecutive_count = 0
@@ -875,12 +880,14 @@ def compare_runs(run_paths, output_prefix):
                         if consecutive_count == 3:
                             first_triple_prediction = prediction
                             break
+                    if first_triple_prediction is None:
+                        first_triple_prediction = cumulative_predictions[-1]
                     if first_triple_prediction == true_index:
                         first_triple_correct_counts[(algorithm, paradigm)][true_index] += 1
 
     # 同一试次按每窗权重累计预测目标分；首次达到 70 分即输出，否则取最高分。
     for paradigm, run in runs.items():
-      for algorithm in ("FBCCA", "JFPM"):
+      for algorithm in ("FBCCA",):
         by_trial = {}
         for row in detail_rows:
             if row["paradigm"] == paradigm and row["algorithm"] == algorithm:
@@ -953,19 +960,6 @@ def compare_runs(run_paths, output_prefix):
             wide_row["{}_itr_bits_per_minute".format(paradigm)] = row[
                 "itr_bits_per_minute"
             ]
-            jfpm_row = next(
-                item for item in summary_rows
-                if item["window_seconds"] == window_seconds
-                and item["paradigm"] == paradigm
-                and item["algorithm"] == "JFPM"
-            )
-            wide_row["{}_jfpm_correct".format(paradigm)] = "{}/{}".format(
-                jfpm_row["correct_count"], jfpm_row["sample_count"]
-            )
-            wide_row["{}_jfpm_accuracy".format(paradigm)] = jfpm_row["accuracy"]
-            wide_row["{}_jfpm_itr_bits_per_minute".format(paradigm)] = jfpm_row[
-                "itr_bits_per_minute"
-            ]
         wide_summary_rows.append(wide_row)
 
     output_prefix = Path(output_prefix)
@@ -985,14 +979,14 @@ def compare_runs(run_paths, output_prefix):
     )
 
     figure, axes = plt.subplots(
-        len(paradigms), 2,
+        len(paradigms), 1,
         figsize=(15, max(4.5, 4.2 * len(paradigms))),
         sharex=True, sharey=True, squeeze=False,
     )
     prediction_times = np.asarray(single_starts) + single_window_seconds
     colors = plt.get_cmap("tab10").colors
     for paradigm_index, paradigm in enumerate(paradigms):
-        for algorithm_index, algorithm in enumerate(("FBCCA", "JFPM")):
+        for algorithm_index, algorithm in enumerate(("FBCCA",)):
             axis = axes[paradigm_index, algorithm_index]
             for target_index, frequency in enumerate(frequencies):
                 accuracies = []
@@ -1027,14 +1021,14 @@ def compare_runs(run_paths, output_prefix):
     plt.close(figure)
 
     figure, axes = plt.subplots(
-        len(paradigms), 2,
+        len(paradigms), 1,
         figsize=(15, max(4.5, 4.2 * len(paradigms))),
         sharex=True, sharey=True, squeeze=False,
     )
     frequency_positions = np.arange(target_count)
     frequency_labels = ["{:.3f}".format(value) for value in frequencies]
     for paradigm_index, paradigm in enumerate(paradigms):
-        for algorithm_index, algorithm in enumerate(("FBCCA", "JFPM")):
+        for algorithm_index, algorithm in enumerate(("FBCCA",)):
             axis = axes[paradigm_index, algorithm_index]
             positive_counts = first_triple_correct_counts[(algorithm, paradigm)]
             sample_counts = first_triple_sample_counts[(algorithm, paradigm)]
@@ -1065,7 +1059,7 @@ def compare_runs(run_paths, output_prefix):
     figure.supylabel("首次三连确认准确率（%）")
     figure.suptitle(
         "首次连续三次输出同一频率的准确率\n"
-        "正确三连为正样本；错误三连或未出现三连均为负样本；标注为正样本数/总样本数",
+        "每个试次采用首次三连结果；若无三连则取 0–3s 累计窗预测；标注为正确数/总样本数",
         fontsize=14,
     )
     figure.tight_layout(rect=(0.03, 0.03, 1, 0.89))
@@ -1073,7 +1067,7 @@ def compare_runs(run_paths, output_prefix):
     plt.close(figure)
 
     algorithm_tables = {}
-    for algorithm, suffix in (("FBCCA", ""), ("JFPM", "_jfpm")):
+    for algorithm, suffix in (("FBCCA", ""),):
         table = [
             "| 窗口(s) | {} |".format(" | ".join(
                 "{} {}".format(paradigm, metric)
@@ -1111,22 +1105,21 @@ def compare_runs(run_paths, output_prefix):
             update_seconds, latency_seconds, sample_rate
         ),
         "- NPZ 同时保存原始 EEG（`eeg_raw`）和串口线程 50 Hz 陷波后 EEG（`eeg`）；离线 FBCCA 使用后者以匹配在线处理。",
-        "- FBCCA/JFPM 谐波数：{}；FBCCA 滤波子带数：{}。".format(
+        "- FBCCA 谐波数：{}；滤波子带数：{}。".format(
             config.PIANO_SSVEP_NUM_HARMONICS, len(config.FBCCA_SUB_BANDS_HZ)
         ),
         "- ITR 决策时长按视觉延迟加分析窗长，并向上取整到更新周期；未计入试次间停顿及目标切换时间。",
         "- 各范式独立统计所有完整采集试次；同一白键的 {} 次重复各自计入准确率和 ITR，错误判断不会触发补采。".format(
             config.PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
         ),
-        "", "## FBCCA", "", *algorithm_tables["FBCCA"],
-        "", "## JFPM", "", *algorithm_tables["JFPM"], "",
+        "", "## FBCCA", "", *algorithm_tables["FBCCA"], "",
         "加权结果和单次识别准确率曲线见：`{}`。首次三连确认准确率（按目标频率）见：`{}`。".format(
             combined_report_path, first_triple_accuracy_path
         ), "",
     ]
     report_path.write_text("\n".join(report), encoding="utf-8")
     weighted_tables = {}
-    for algorithm in ("FBCCA", "JFPM"):
+    for algorithm in ("FBCCA",):
         weighted_table = [
             "| 范式 | 正确数 | 准确率 | 平均决策时长(s) | ITR (bit/min) |",
             "|---|---:|---:|---:|---:|",
@@ -1145,9 +1138,7 @@ def compare_runs(run_paths, output_prefix):
         "- 每窗权重：{}；累计达到 70 分提前输出，否则数据完整时在 3.00 秒输出最高分目标。".format(
             "/".join(str(value) for value in weighted_values)
         ),
-        "- JFPM 使用钢琴刺激相位，并补偿 {:.3f}s 视觉延迟。".format(latency_seconds),
-        "", "## FBCCA", "", *weighted_tables["FBCCA"],
-        "", "## JFPM", "", *weighted_tables["JFPM"], "",
+        "", "## FBCCA", "", *weighted_tables["FBCCA"], "",
         "逐窗及逐频率结果分别见主报告和频率报告。", "",
     ]
     single_accuracy_report = [
@@ -1163,7 +1154,7 @@ def compare_runs(run_paths, output_prefix):
     combined_report_path.write_text("\n".join(combined_report), encoding="utf-8")
 
     frequency_report = ["# 钢琴块不同目标频率准确率对比", ""]
-    for algorithm in ("FBCCA", "JFPM"):
+    for algorithm in ("FBCCA",):
         for window_seconds, is_weighted in [
             *((value, False) for value in time_windows), ("加权", True)
         ]:
@@ -1213,18 +1204,21 @@ def compare_runs(run_paths, output_prefix):
 
 def piano_compare_main(argv=None):
     parser = argparse.ArgumentParser(
-        description="比较钢琴 block、ring、circles 刺激模式的 EEG 分类结果。",
+        description="分析钢琴 block、ring、circles 刺激模式的 FBCCA 分类结果。",
         epilog=(
-            "示例：python tools/compare_piano_paradigms.py --index 2；"
-            "至少提供两种范式数据，缺少的模式会自动跳过。"
+            "直接运行 piano 子命令会列出可用数据组供选择；"
+            "也可通过 --subject 和 --index 指定数据。"
         ),
     )
     parser.add_argument(
-        "--index", type=int, default=1,
-        help="数据集编号，对应 piano_<范式>_<编号>.npz（默认：1）",
+        "--index", type=int, default=None,
+        help="数据集编号；省略时进入交互选择（支持只分析一个范式）",
     )
     parser.add_argument(
         "--session", help="兼容旧版文件名：按旧会话编号自动配对文件",
+    )
+    parser.add_argument(
+        "--subject", help="从对应受试者目录选择数据，并将分析结果写入同名结果目录",
     )
     parser.add_argument("--block", help="手动指定 block 范式采集 NPZ")
     parser.add_argument("--ring", help="手动指定 ring 范式采集 NPZ")
@@ -1237,11 +1231,50 @@ def piano_compare_main(argv=None):
 
     explicit_paths = {name: getattr(args, name) for name in PARADIGMS}
     provided_paths = [path for path in explicit_paths.values() if path]
-    if args.session and provided_paths:
-        parser.error("--session 和三个手动文件路径参数不能同时使用")
-    if provided_paths and len(provided_paths) < 2:
-        parser.error("至少要提供两种范式文件；可使用 --block、--ring、--circles 中任意两个或三个")
-    if args.index < 1:
+    data_directory = ROOT / config.PIANO_COMPARE_DATA_DIRECTORY
+    interactive = not (args.session or args.subject or args.index is not None
+                       or provided_paths)
+    if interactive:
+        groups = {}
+        for paradigm in PARADIGMS:
+            pattern = re.compile(r"^piano_{}_([0-9]+)\.npz$".format(paradigm))
+            if data_directory.is_dir():
+                for path in data_directory.rglob("piano_{}_*.npz".format(paradigm)):
+                    match = pattern.match(path.name)
+                    if match:
+                        key = (path.parent, int(match.group(1)))
+                        groups.setdefault(key, {})[paradigm] = path
+        options = sorted(
+            ((folder, index, paths) for (folder, index), paths in groups.items()
+             if paths),
+            key=lambda item: (item[0].name.casefold(), item[1]),
+        )
+        if not options:
+            parser.error("没有找到范式数据组：{}".format(data_directory))
+        print("可用于 FBCCA 分析的数据组：")
+        for option_index, (folder, dataset_index, paths) in enumerate(options, 1):
+            present = ", ".join(name for name in PARADIGMS if name in paths)
+            print("  {}) 受试者 {} / 数据组 {}（范式：{}）".format(
+                option_index, folder.name, dataset_index, present
+            ))
+        while True:
+            try:
+                choice = input("请输入要分析的数据组序号（q 退出）：").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("已取消。")
+                return 0
+            if choice.casefold() == "q":
+                print("已取消。")
+                return 0
+            if choice.isdigit() and 1 <= int(choice) <= len(options):
+                selected_folder, args.index, _ = options[int(choice) - 1]
+                args.subject = selected_folder.name
+                break
+            print("请输入 1 到 {} 之间的序号，或输入 q 退出。".format(len(options)))
+
+    if args.session and (provided_paths or args.subject):
+        parser.error("--session 不能与 --subject 或手动文件路径参数同时使用")
+    if args.index is not None and args.index < 1:
         parser.error("--index 必须是大于 0 的整数")
 
     if provided_paths:
@@ -1249,42 +1282,61 @@ def piano_compare_main(argv=None):
             paradigm: path for paradigm, path in explicit_paths.items() if path
         }
         output_id = None
+        subject_id = Path(next(iter(run_paths.values()))).parent.name
+        parent_dirs = {Path(path).resolve().parent for path in run_paths.values()}
+        if len(parent_dirs) > 1:
+            parser.error("手动指定的采集文件必须来自同一个受试者目录")
     elif args.session:
-        data_directory = ROOT / config.PIANO_COMPARE_DATA_DIRECTORY
         try:
             run_paths, output_id = discover_run_paths(
                 data_directory, session_id=args.session
             )
         except ValueError as error:
             parser.error(str(error))
+        subject_id = output_id
     else:
-        data_directory = ROOT / config.PIANO_COMPARE_DATA_DIRECTORY
-        candidates = {
-            paradigm: data_directory / "piano_{}_{}.npz".format(
-                paradigm, args.index
-            )
-            for paradigm in PARADIGMS
+        if args.index is None:
+            args.index = 1
+        candidate_groups = {}
+        for paradigm in PARADIGMS:
+            filename = "piano_{}_{}.npz".format(paradigm, args.index)
+            candidates = list(data_directory.rglob(filename)) if data_directory.is_dir() else []
+            if args.subject:
+                candidates = [path for path in candidates
+                              if path.parent.name == args.subject]
+            for path in candidates:
+                candidate_groups.setdefault(path.parent, {})[paradigm] = path
+        complete_groups = {
+            folder: paths for folder, paths in candidate_groups.items()
+            if paths
         }
-        run_paths = {
-            paradigm: path for paradigm, path in candidates.items()
-            if path.is_file()
-        }
-        if len(run_paths) < 2:
-            missing = [
-                "{}: {}".format(paradigm, path)
-                for paradigm, path in candidates.items()
-                if not path.is_file()
-            ]
+        if len(complete_groups) != 1:
+            found = sorted(folder.name for folder in complete_groups)
             parser.error(
-                "编号 {} 至少需要两种范式数据；当前找到 {} 种。缺少文件：\n{}".format(
-                    args.index, len(run_paths), "\n".join(missing)
+                "数据集编号 {} 匹配到 {} 个受试者目录{}；请用 --subject 指定。".format(
+                    args.index, len(complete_groups),
+                    ("：" + "、".join(found)) if found else "",
                 )
             )
+        subject_folder, run_paths = next(iter(complete_groups.items()))
+        subject_id = subject_folder.name
+        if not run_paths:
+            parser.error("受试者目录中没有可用范式数据。")
         output_id = str(args.index)
 
     batch_id = infer_batch_id(run_paths, fallback=output_id)
     folder_name = args.output_name or "piano_paradigm_compare_{}".format(batch_id)
-    output_directory = create_output_directory(ROOT / "results", folder_name)
+    safe_subject_id = re.sub(r"[^\w.-]+", "_", str(subject_id), flags=re.UNICODE).strip("._")
+    if not safe_subject_id:
+        safe_subject_id = "unknown_subject"
+    source_directories = {Path(path).resolve().parent for path in run_paths.values()}
+    subject_directory = (
+        next(iter(source_directories)) if len(source_directories) == 1
+        else ROOT / config.PIANO_COMPARE_DATA_DIRECTORY / safe_subject_id
+    )
+    output_directory = create_output_directory(
+        subject_directory / "analysis", folder_name
+    )
     output_prefix = output_directory / "piano_paradigm_compare"
 
     print("使用的采集文件：")

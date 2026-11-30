@@ -139,7 +139,11 @@ def analyze_group(data_directory, paradigm, dataset_ids,
     frequency_values = set()
     sample_rate_reference = None
     roots_reference = None
-    all_windows = tuple(sorted(set(fixed_windows) | set(triple_horizons)))
+    update_seconds = float(config.PIANO_COMPARE_UPDATE_INTERVAL_SECONDS)
+    seed_window = triple_horizons[0] - update_seconds
+    all_windows = tuple(sorted(
+        set(fixed_windows) | set(triple_horizons) | {seed_window}
+    ))
 
     for dataset_id in dataset_ids:
         run, path, frequencies = load_dataset(
@@ -185,7 +189,8 @@ def analyze_group(data_directory, paradigm, dataset_ids,
 
             for horizon_index, horizon in enumerate(triple_horizons):
                 result = _first_triple_result(
-                    predictions, triple_horizons[:horizon_index + 1]
+                    predictions,
+                    (seed_window,) + triple_horizons[:horizon_index + 1],
                 )
                 if result is None:
                     continue
@@ -413,9 +418,7 @@ def generate_comparison(data_directory, output_directory):
     fixed_windows = tuple(
         float(value) for value in config.PIANO_COMPARE_TIME_WINDOWS_SECONDS
     )
-    triple_horizons = tuple(
-        float(value) for value in config.PIANO_FIRST_TRIPLE_HORIZONS_SECONDS
-    )
+    triple_horizons = fixed_windows
     latency_seconds = float(config.PIANO_COMPARE_LATENCY_SECONDS)
     if (not fixed_windows or not triple_horizons or latency_seconds < 0 or
             tuple(sorted(set(fixed_windows))) != fixed_windows or

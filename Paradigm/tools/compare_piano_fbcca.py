@@ -199,12 +199,14 @@ def compare_fbcca_runs(run_paths, output_directory):
     time_windows = tuple(
         float(value) for value in config.PIANO_COMPARE_TIME_WINDOWS_SECONDS
     )
-    horizons = tuple(
-        float(value) for value in config.PIANO_FIRST_TRIPLE_HORIZONS_SECONDS
-    )
+    horizons = time_windows
+    # 首次三连序列还包含输出截止时长之前的 0–1.50s 首窗。
     if (not time_windows or min(time_windows) <= 0 or update_seconds <= 0 or
-            not horizons or tuple(sorted(set(horizons))) != horizons or
-            horizons[0] <= 0):
+            tuple(sorted(set(time_windows))) != time_windows):
+        raise ValueError("分析窗配置不能为空，更新间隔必须大于 0")
+    seed_window = horizons[0] - update_seconds
+    prediction_windows = (seed_window,) + horizons
+    if seed_window <= 0:
         raise ValueError("分析窗配置不能为空，更新间隔必须大于 0")
 
     summary_rows = []
@@ -297,7 +299,7 @@ def compare_fbcca_runs(run_paths, output_directory):
                 int(epoch["start_index"])
                 + int(round(latency_seconds * sample_rate))
             )
-            for horizon in horizons:
+            for horizon in prediction_windows:
                 window_samples = int(round(horizon * sample_rate))
                 end = epoch_start + window_samples
                 if end > int(epoch["end_index"]):
@@ -331,10 +333,10 @@ def compare_fbcca_runs(run_paths, output_directory):
                     previous = prediction
                     consecutive = 1
                 if consecutive == 3:
-                    first_triple_index = prediction_index
+                    first_triple_index = prediction_index - 1
                     break
             if (first_triple_index is not None and
-                    predictions[first_triple_index] == true_index):
+                    predictions[first_triple_index + 1] == true_index):
                 detection_counts[paradigm][first_triple_index] += 1
             elif (first_triple_index is None and predictions and
                     predictions[-1] == true_index):
@@ -345,7 +347,7 @@ def compare_fbcca_runs(run_paths, output_directory):
                 result = None
                 previous = None
                 consecutive = 0
-                for prediction in predictions[:horizon_index + 1]:
+                for prediction in predictions[:horizon_index + 2]:
                     if prediction is None:
                         previous = None
                         consecutive = 0
@@ -360,7 +362,7 @@ def compare_fbcca_runs(run_paths, output_directory):
                         break
                 if result is None:
                     # 当前累计窗口没有三连时，以当前窗口预测作为结果。
-                    result = predictions[horizon_index]
+                    result = predictions[horizon_index + 1]
                 if result is None:
                     continue
                 count_by_horizon[horizon_index, true_index] += 1

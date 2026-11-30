@@ -134,9 +134,9 @@ void startContinuousReadMode() {
   writeRegister(0x01, CONFIG1_REG);    
   writeRegister(0x02, CONFIG2_REG);    
   writeRegister(0x03, CONFIG3_REG);    
-  for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, CHnSET_REG); 
-  writeRegister(0x0D, 0xFF);           // BIAS正端全开
-  writeRegister(0x0E, 0xFF);           // BIAS负端全开
+  writeChannelRegisters(CHnSET_REG);
+  writeRegister(0x0D, 0xEE);           // BIAS正端排除CH1、CH5
+  writeRegister(0x0E, 0xEE);           // BIAS负端排除CH1、CH5
   writeRegister(0x15, 0x20);           // 开启SRB1，配合硬件差分输入
 
   writeRegister(0x04, 0x00);           // 关导联
@@ -150,9 +150,9 @@ void startContinuousReadMode() {
 void startImpedanceMeasurementMode() { 
   sendCommand(SDATAC);                 
   writeRegister(0x04, 0x06);           // 6nA 交流激励
-  writeRegister(0x0F, 0xFF);           
+  writeRegister(0x0F, 0xEE);           // LOFF正端排除CH1、CH5
   writeRegister(0x10, 0x00);           
-  for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, CHnSET_REG); 
+  writeChannelRegisters(CHnSET_REG);
   sendCommand(START);                  
   sendCommand(RDATAC);                 
 }                                      
@@ -162,7 +162,7 @@ void startSelfTestMode() {
   writeRegister(0x01, 0x95);           
   writeRegister(0x02, 0xD1);           // 开启测试信号
   writeRegister(0x03, CONFIG3_REG);    
-  for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, 0x65); 
+  writeChannelRegisters(0x65);
   sendCommand(START);                  
   sendCommand(RDATAC);                 
 }                                      
@@ -173,7 +173,7 @@ void initADS1299() {
   writeRegister(0x01, CONFIG1_REG);    
   writeRegister(0x02, CONFIG2_REG);    
   writeRegister(0x03, CONFIG3_REG);    
-  for (int i = 0x05; i <= 0x0C; i++) writeRegister(i, CHnSET_REG); 
+  writeChannelRegisters(CHnSET_REG);
   writeRegister(0x15, 0x00);           
 
   writeRegister(0x04, 0x00);           
@@ -232,6 +232,16 @@ void writeRegister(byte reg, byte value) {
   digitalWrite(CS_PIN, HIGH);
 }
 
+void writeChannelRegisters(byte activeConfig) {
+  for (int reg = 0x05; reg <= 0x0C; reg++) {
+    byte channelConfig = activeConfig;
+    if (reg == 0x05 || reg == 0x09) {
+      // 停用CH1、CH5，并将输入MUX设为短接。
+      channelConfig = (activeConfig & 0x78) | 0x81;
+    }
+    writeRegister(reg, channelConfig);
+  }
+}
 byte readRegister(byte reg) {
   digitalWrite(CS_PIN, LOW);
   SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE1));

@@ -28,6 +28,8 @@ from config import (
     NEWTON_RING_CONTRAST, NEWTON_RING_RADIUS_FRACTION,
     NEWTON_RING_MARKER_DIAMETER_FRACTION, NEWTON_RING_PHASE_OFFSET,
     NEWTON_RING_REFRESH_RATE_HZ, PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
+    PIANO_SINGLE_TARGET_FREQUENCIES_HZ,
+    PIANO_BLOCK_STIMULUS_SIZE_SCALE, PIANO_CIRCLES_STIMULUS_SIZE_SCALE,
 )
 
 
@@ -141,16 +143,29 @@ class PianoKey:
         background = NEXT_TARGET_BG_COLOR if next_target else LIGHT_COLOR
         pygame.draw.rect(surface, background, self.rect)
         if target_label is not None:
+            # 按白键序号循环分配上、中、下三段：第 1 键上、第 2 键中、第 3 键下。
+            section_index = self.index % 3
+            section_top = self.rect.top + self.rect.height * section_index // 3
+            section_bottom = self.rect.top + self.rect.height * (section_index + 1) // 3
+            block_area = pygame.Rect(
+                self.rect.left,
+                section_top,
+                self.rect.width,
+                max(1, section_bottom - section_top),
+            )
+            block_area.inflate_ip(
+                -round(block_area.width * 0.3),
+                -round(block_area.height * 0.3),
+            )
+            block_area.inflate_ip(
+                -round(block_area.width * (1.0 - PIANO_BLOCK_STIMULUS_SIZE_SCALE)),
+                -round(block_area.height * (1.0 - PIANO_BLOCK_STIMULUS_SIZE_SCALE)),
+            )
             _draw_target_marker(
                 surface, self.rect, target_label, target_frequency_hz,
                 elapsed_seconds, stimulation_active, font, marker_frame,
                 stimulus_value,
-                block_area=pygame.Rect(
-                    self.rect.left,
-                    self.rect.bottom - max(1, self.rect.height // 3),
-                    self.rect.width,
-                    max(1, self.rect.height // 3),
-                ),
+                block_area=block_area,
                 label_at_top=True,
                 paradigm=paradigm,
                 marker_at_bottom=True,
@@ -171,9 +186,14 @@ def _draw_target_marker(surface, rect, label, frequency_hz, elapsed_seconds,
                   (elapsed_seconds * float(frequency_hz)) % 1.0 < 0.5))
     color = STIMULUS_DARK_GRAY if is_bright else STIMULUS_DIM_GRAY
     center = rect.center
-    radius = max(5, int(min(rect.width, rect.height) * 0.15))
+    radius = max(
+        1, round(
+            max(5, int(min(rect.width, rect.height) * 0.15)) * 0.8
+            * PIANO_CIRCLES_STIMULUS_SIZE_SCALE
+        )
+    )
     if paradigm == "block":
-        # 方块刺激只画在白键底部三分之一；未启动时保持白色，启动后黑白交替。
+        # 方块刺激画在调用方指定的白键分区；未启动时保持白色，启动后黑白交替。
         if block_area is not None:
             if not stimulation_active:
                 block_color = (255, 255, 255)
@@ -186,7 +206,7 @@ def _draw_target_marker(surface, rect, label, frequency_hz, elapsed_seconds,
             pygame.draw.rect(surface, block_color, block_area)
     elif paradigm == "circles":
         pygame.draw.circle(surface, color, center, radius)
-        small_radius = max(3, int(radius * 0.28))
+        small_radius = max(1, int(radius * 0.28))
         orbit_radius = radius + small_radius * 2
         for dot_index in range(8):
             angle = math.radians(dot_index * 45 - 90)
@@ -257,18 +277,35 @@ class SSVEP_Piano:
 
     def __init__(self, integrated=False, hosted=False, beta_mode=False,
                  on_targets_changed=None, can_import_score=None,
-                 paradigm=STIMULUS_PARADIGM, comparison_mode=False):
+                 paradigm=STIMULUS_PARADIGM, comparison_mode=False,
+                 single_target_mode=False, target_frequencies_hz=None):
         self.integrated = bool(integrated)
         self.hosted = bool(hosted)
         self.beta_mode = bool(beta_mode)
         self.comparison_mode = bool(comparison_mode)
+        self.single_target_mode = bool(single_target_mode)
+        self._target_frequency_override = (
+            tuple(float(value) for value in target_frequencies_hz)
+            if target_frequencies_hz is not None else
+            tuple(float(value) for value in PIANO_SINGLE_TARGET_FREQUENCIES_HZ)
+        )
+        if (len(self._target_frequency_override) != 7 or
+                any(not math.isfinite(value) or value <= 0
+                    for value in self._target_frequency_override)):
+            raise ValueError("单目标模式需要恰好 7 个有限正数目标频率。")
+        self.single_target_index = 0
+        self.single_target_round = 1
+        self.single_target_completed_indices = set()
+        self.active_target_index = None
+        self.comparison_target_index = 0 if self.comparison_mode else None
         self.on_targets_changed = on_targets_changed
         self.can_import_score = can_import_score
         self.paradigm = paradigm if paradigm in ("block", "ring", "circles") else "block"
         self.stimulus_frame_index = 0
         self.stimulus_backend = None
         self.target_roots = (
-            [note[:-1] for note in NOTE_NAMES] if self.comparison_mode
+            [note[:-1] for note in NOTE_NAMES]
+            if self.comparison_mode or self.single_target_mode
             else list(CHORD_TARGET_LABELS)
         )
         self.target_pitch_classes = [
@@ -564,6 +601,8 @@ class SSVEP_Piano:
 
     @property
     def target_frequencies(self):
+        if self.single_target_mode:
+            return list(self._target_frequency_override)
         return list(TARGET_FREQUENCIES_HZ[:len(self.target_roots)])
 
     def _target_index_for_pitch(self, pitch_class):
@@ -617,13 +656,42 @@ class SSVEP_Piano:
         self.comparison_mode = bool(enabled)
         if self.comparison_mode:
             self.target_roots = [note[:-1] for note in NOTE_NAMES]
+            self.comparison_target_index = 0
+        elif self.score_loaded:
+            self.target_roots = _score_target_roots(self.score_chords)
+            self.comparison_target_index = None
+        else:
+            self.target_roots = list(CHORD_TARGET_LABELS)
+            self.comparison_target_index = None
+        self.target_pitch_classes = [
+            _root_pitch_class(root) for root in self.target_roots
+        ]
+        self._notify_targets_changed()
+
+    def set_single_target_mode(self, enabled, target_frequencies_hz=None):
+        """切换随机单目标采集显示，并同步七个目标频率。"""
+        if self.stimulation_started:
+            raise RuntimeError("请先停止钢琴刺激，再切换单目标采集模式")
+        if target_frequencies_hz is not None:
+            frequencies = tuple(float(value) for value in target_frequencies_hz)
+            if (len(frequencies) != 7 or
+                    any(not math.isfinite(value) or value <= 0 for value in frequencies)):
+                raise ValueError("单目标模式需要恰好 7 个有限正数目标频率。")
+            self._target_frequency_override = frequencies
+        self.single_target_mode = bool(enabled)
+        if self.single_target_mode:
+            self.comparison_mode = False
+            self.target_roots = [note[:-1] for note in NOTE_NAMES]
+            self.single_target_index = 0
+            self.single_target_round = 1
+            self.single_target_completed_indices.clear()
+        elif self.comparison_mode:
+            self.target_roots = [note[:-1] for note in NOTE_NAMES]
         elif self.score_loaded:
             self.target_roots = _score_target_roots(self.score_chords)
         else:
             self.target_roots = list(CHORD_TARGET_LABELS)
-        self.target_pitch_classes = [
-            _root_pitch_class(root) for root in self.target_roots
-        ]
+        self.target_pitch_classes = [_root_pitch_class(root) for root in self.target_roots]
         self._notify_targets_changed()
 
     def _target_index_for_letter(self, letter):
@@ -770,19 +838,22 @@ class SSVEP_Piano:
         print("识别为 {}，当前应弹 {}；已跳过演奏。".format(predicted, expected))
         return False
 
-    def start_hosted_stimulation(self):
+    def start_hosted_stimulation(self, active_target_index=None):
         """由 SSVEP 主窗口启动钢琴视觉刺激。"""
         self.stimulation_started = True
+        self.active_target_index = active_target_index
         self.stimulation_start_ticks = pygame.time.get_ticks()
         self.stimulus_frame_index = 0
         for index, frequency in enumerate(self.target_frequencies):
-            self.stimulus_backend.start(
-                index, frequency, index * 0.5 * math.pi,
-                float("inf"),
-            )
+            if active_target_index is None or index == active_target_index:
+                self.stimulus_backend.start(
+                    index, frequency, index * 0.5 * math.pi,
+                    float("inf"),
+                )
 
     def stop_hosted_stimulation(self):
         self.stimulation_started = False
+        self.active_target_index = None
         if self.stimulus_backend is not None:
             self.stimulus_backend.stop()
 
@@ -1143,7 +1214,9 @@ class SSVEP_Piano:
             title_text += "  ·  {} BPM  ·  {} 拍/小节".format(
                 self.score_tempo, self.score_beats
             )
-        if self.comparison_mode:
+        if self.single_target_mode:
+            title_text += "  ·  随机单目标采集"
+        elif self.comparison_mode:
             title_text += "  ·  三范式对比采集"
         elif self.beta_mode:
             title_text += "  ·  Beta 延迟触发"
@@ -1197,6 +1270,34 @@ class SSVEP_Piano:
         button_text = self.score_hint_font.render("导入曲谱", True, SCORE_TEXT_COLOR)
         self.screen.blit(button_text, button_text.get_rect(center=self.import_button.center))
 
+        if self.single_target_mode:
+            target_index = min(max(int(self.single_target_index), 0), 6)
+            status_text = "七频率同时闪烁；本试次评估目标 {} · {:.3g} Hz。第 {} 轮".format(
+                NOTE_NAMES[target_index], self.target_frequencies[target_index],
+                self.single_target_round,
+            )
+            status_color = SCORE_TEXT_COLOR
+            status = self.score_hint_font.render(status_text, True, status_color)
+            self.screen.blit(status, status.get_rect(center=(self.width // 2, int(score_bottom * 0.25))))
+            slot_width = self.width / 7.0
+            box_width = int(slot_width * 0.72)
+            box_height = max(70, int(score_bottom * 0.36))
+            box_y = int(score_bottom * 0.43)
+            for index, note in enumerate(NOTE_NAMES):
+                box = pygame.Rect(0, box_y, box_width, box_height)
+                box.centerx = int((index + 0.5) * slot_width)
+                current = index == target_index
+                fill = (238, 105, 170) if current else (
+                    (55, 55, 55) if index in self.single_target_completed_indices
+                    else (38, 38, 38)
+                )
+                pygame.draw.rect(self.screen, fill, box, border_radius=12)
+                pygame.draw.rect(self.screen, SCORE_ACTIVE_BORDER if current else (95, 95, 95),
+                                 box, width=3 if current else 1, border_radius=12)
+                label = "{}\n{:.3g} Hz".format(note, self.target_frequencies[index])
+                text = self.score_hint_font.render(label, True, SCORE_TEXT_COLOR)
+                self.screen.blit(text, text.get_rect(center=box.center))
+            return
         if self.comparison_mode:
             status_text = "三范式采集：{}；每键 {} 次，按空格采集一次。".format(
                 " → ".join(NOTE_NAMES),
@@ -1277,31 +1378,50 @@ class SSVEP_Piano:
             else 0.0
         )
         self._draw_score()
-        next_target_pitch = self._expected_chord_root()
+        if self.single_target_mode:
+            target_index = self.single_target_index
+            next_target_pitch = self.target_pitch_classes[target_index]
+        elif self.comparison_mode:
+            target_index = self.comparison_target_index
+            next_target_pitch = (
+                self.target_pitch_classes[target_index]
+                if target_index is not None and
+                0 <= target_index < len(self.target_pitch_classes)
+                else None
+            )
+        else:
+            next_target_pitch = self._expected_chord_root()
 
         # 先画白键，再画黑键，保证黑键覆盖白键边缘并保持纯黑不闪烁。
         for key in self.keys:
             pitch_class = WHITE_PITCH_CLASSES[key.index]
             target_index = self._target_index_for_pitch(pitch_class)
+            target_active = self.stimulation_started and (
+                self.active_target_index is None or
+                target_index == self.active_target_index
+            )
+            target_elapsed = elapsed_seconds if target_active else 0.0
             key.draw(
                 self.screen,
-                elapsed_seconds,
+                target_elapsed,
                 self.font,
-                stimulation_active=self.stimulation_started,
+                stimulation_active=target_active,
                 selected=pitch_class == self.selected_index,
-                next_target=pitch_class == next_target_pitch,
+                next_target=(pitch_class == next_target_pitch or
+                             (self.single_target_mode and
+                              target_index == self.single_target_index)),
                 target_label=(self.target_roots[target_index]
                               if target_index is not None else None),
                 target_frequency_hz=(self.target_frequencies[target_index]
                                      if target_index is not None else None),
                 marker_frame=(self._piano_ring_frame(target_index, key.rect.size,
-                                                     elapsed_seconds)
+                                                     target_elapsed)
                               if target_index is not None and self.paradigm == "ring"
                               else None),
                 stimulus_value=(self.stimulus_backend.next_frame(
                     target_index, self.stimulus_frame_index, elapsed_seconds,
                     key.rect.size,
-                ) if target_index is not None and self.paradigm == "block"
+                ) if target_index is not None and target_active and self.paradigm == "block"
                 and self.stimulation_started else None),
                 paradigm=self.paradigm,
             )

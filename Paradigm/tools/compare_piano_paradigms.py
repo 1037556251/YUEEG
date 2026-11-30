@@ -244,7 +244,9 @@ def compare_runs(run_paths, output_prefix):
                         )
                     )
                 predicted_index, score = fbcca_realtime(
-                    eeg, frequencies, sample_rate, num_harms=4, num_fbs=4
+                    eeg, frequencies, sample_rate,
+                    num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                    num_fbs=len(config.FBCCA_SUB_BANDS_HZ)
                 )
                 predicted_index = int(predicted_index)
                 true_index = int(epoch["true_index"])

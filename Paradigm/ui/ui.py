@@ -16,11 +16,11 @@ from PyQt5.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
-from config import PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
 
 BACKGROUND = "#101317"
 PANEL = "#1B2027"
@@ -76,9 +76,9 @@ def initUI(self, with_monitor=False):
     target_count = len(self.target_frequencies())
     is_piano = bool(getattr(self, "piano_mode", False))
     is_piano_beta = bool(getattr(self, "beta_mode", False))
-    is_piano_compare = bool(getattr(self, "piano_compare_mode", False))
+    is_piano_single_target = bool(getattr(self, "piano_single_target_mode", False))
     self.setWindowTitle(
-        "YuEEG · 钢琴块三范式对比采集" if is_piano_compare else
+        "YuEEG · 钢琴块随机单目标采集" if is_piano_single_target else
         "YuEEG · 钢琴块 Beta（连续识别）" if is_piano_beta else
         "YuEEG · 钢琴块 SSVEP（曲谱根音）" if is_piano
         else "YuEEG · SSVEP 检测（{} 目标）".format(target_count)
@@ -128,6 +128,16 @@ def initUI(self, with_monitor=False):
         max(0, self.comboParadigm.findData(getattr(self, "paradigm", "block")))
     )
     self.comboParadigm.setToolTip("选择视觉刺激范式；识别目标与频率映射保持不变")
+
+    self.comboDecoder = QComboBox()
+    self.comboDecoder.addItem("FBCCA", "fbcca")
+    self.comboDecoder.addItem("JFPM（实验）", "jfpm")
+    self.comboDecoder.setCurrentIndex(
+        max(0, self.comboDecoder.findData(getattr(self, "_decoder_mode", "fbcca")))
+    )
+    self.comboDecoder.setToolTip(
+        "JFPM 使用固定相位参考，需要先完成视觉潜伏期校准"
+    )
 
     self.buttonAbove = QPushButton("开始")
     self.buttonAbove.setCursor(Qt.PointingHandCursor)
@@ -179,6 +189,7 @@ def initUI(self, with_monitor=False):
     top.addWidget(self.comboPort)
     top.addWidget(self.btnRefresh)
     top.addWidget(self.comboParadigm)
+    top.addWidget(self.comboDecoder)
     top.addWidget(self.labelStatus, 1)
     top.addWidget(self.buttonMode)
     top.addWidget(self.comboTrainingTarget)
@@ -234,16 +245,14 @@ def initUI(self, with_monitor=False):
         piano_info_layout.setContentsMargins(24, 24, 24, 24)
         piano_info_layout.setSpacing(12)
         piano_title = QLabel(
-            "钢琴块三范式对比采集控制台" if is_piano_compare else
+            "钢琴块随机单目标采集控制台" if is_piano_single_target else
             "钢琴块 Beta 实验控制台" if is_piano_beta else "钢琴块实验控制台"
         )
         self._piano_title_label = piano_title
         piano_title.setStyleSheet("font-size: 24px; font-weight: bold;")
         piano_help = QLabel(
-            "七个白键按顺序各采集 {} 次；每按一次空格采集一次，不因识别错误重采。"
-            "请分别运行方块、牛顿环和圆形加八点三种范式。程序会记录 EEG 与滑窗判断。"
-            .format(PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY)
-            if is_piano_compare else
+            "七个目标各随机采集 10 次；每按一次空格完成一个试次，不因识别错误重采。"
+            if is_piano_single_target else
             "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
             "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
             if is_piano_beta else
@@ -254,11 +263,10 @@ def initUI(self, with_monitor=False):
         self._piano_help_label = piano_help
         piano_help.setStyleSheet("color: #C9D3E0; font-size: 16px;")
         self.buttonBetaMode = QPushButton(
-            "连续识别引擎（对比采集）" if is_piano_compare else
             "Beta 模式：已开启" if is_piano_beta else "启用 Beta 模式"
         )
         self.buttonBetaMode.setCheckable(True)
-        self.buttonBetaMode.setChecked(is_piano_beta and not is_piano_compare)
+        self.buttonBetaMode.setChecked(is_piano_beta)
         self.buttonBetaMode.setMinimumHeight(48)
         self.buttonBetaMode.setStyleSheet(
             "QPushButton { background: #33434A; border: 1px solid #4CC2C4; "
@@ -266,28 +274,32 @@ def initUI(self, with_monitor=False):
             "QPushButton:checked { background: #2F6F63; }"
             "QPushButton:disabled { background: #3A3A3A; color: #999999; }"
         )
-        self.buttonBetaMode.setEnabled(not is_piano_compare)
-        self.buttonCompareMode = QPushButton(
-            "三范式对比采集：已开启" if is_piano_compare else "启用三范式对比采集"
+
+        self.buttonSingleTargetMode = QPushButton(
+            "七频率同时闪烁采集：已开启" if is_piano_single_target
+            else "七频率同时闪烁采集"
         )
-        self.buttonCompareMode.setCheckable(True)
-        self.buttonCompareMode.setChecked(is_piano_compare)
-        self.buttonCompareMode.setMinimumHeight(48)
-        self.buttonCompareMode.setStyleSheet(
+        self.buttonSingleTargetMode.setCheckable(True)
+        self.buttonSingleTargetMode.setChecked(is_piano_single_target)
+        self.buttonSingleTargetMode.setMinimumHeight(48)
+        self.buttonSingleTargetMode.setStyleSheet(
             "QPushButton { background: #33434A; border: 1px solid #4CC2C4; "
             "border-radius: 8px; padding: 8px 16px; font-size: 16px; }"
             "QPushButton:checked { background: #2F6F63; }"
             "QPushButton:disabled { background: #3A3A3A; color: #999999; }"
         )
-        self.buttonCompareMode.setToolTip(
-            "C4 至 B4 七个白键依次各采集 {} 次；每种视觉范式单独运行一轮".format(
-                PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
-            )
+        self.buttonSingleTargetMode.setToolTip(
+            "七个目标频率同时闪烁，随机逐目标采集并记录首次连续三次相同判断"
         )
+        self.editSessionId = QLineEdit()
+        self.editSessionId.setPlaceholderText("受试者编号（支持中文，可留空自动生成）")
+        self.editSessionId.setMaximumWidth(220)
+        self.editSessionId.setMaxLength(64)
         piano_info_layout.addWidget(piano_title)
         piano_info_layout.addWidget(piano_help)
+        piano_info_layout.addWidget(self.editSessionId)
         piano_info_layout.addWidget(self.buttonBetaMode)
-        piano_info_layout.addWidget(self.buttonCompareMode)
+        piano_info_layout.addWidget(self.buttonSingleTargetMode)
         piano_info_layout.addStretch(1)
         root.addWidget(piano_info, 1)
     else:
@@ -354,3 +366,4 @@ def refresh_serial_ports(self):
     elif not getattr(self, "_serial_connected", False):
         self.labelStatus.setText("已找到 {} 个串口，选择后点“开始”".format(len(ports)))
         self.labelStatus.setStyleSheet("color: #93A1B3; font-size: 13px;")
+

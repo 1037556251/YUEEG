@@ -20,11 +20,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import config
-from src.FBCCA2 import fbcca_realtime, jfpm_realtime
+from src.FBCCA2 import fbcca_realtime
 from ssvep_analysis import PARADIGMS, create_output_directory, infer_batch_id, load_run
 
 
-ALGORITHMS = ("FBCCA", "JFPM")
+ALGORITHMS = ("FBCCA",)
 
 
 def first_three_same(predictions):
@@ -45,23 +45,13 @@ def first_three_same(predictions):
     return None
 
 
-def classify_window(eeg, algorithm, frequencies, sample_rate, elapsed_seconds):
-    """对单个滑动窗执行 FBCCA 或 JFPM 分类。"""
-    if algorithm == "JFPM":
-        phases = (
-            np.arange(len(frequencies)) * 0.5 * np.pi
-            + 2 * np.pi * frequencies * elapsed_seconds
-        )
-        prediction, _ = jfpm_realtime(
-            eeg, frequencies, sample_rate, phases,
-            num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-            num_fbs=4,
-        )
-    else:
-        prediction, _ = fbcca_realtime(
-            eeg, frequencies, sample_rate,
-            num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-        )
+def classify_window(eeg, frequencies, sample_rate):
+    """对从试次起点累计至当前时长的 EEG 执行 FBCCA 分类。"""
+    prediction, _ = fbcca_realtime(
+        eeg, frequencies, sample_rate,
+        num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+        num_fbs=len(config.FBCCA_SUB_BANDS_HZ),
+    )
     prediction = int(prediction)
     return prediction if 0 <= prediction < len(frequencies) else None
 
@@ -93,21 +83,17 @@ def evaluate_runs(run_paths):
     sample_rate = float(reference["sample_rate"])
     latency_seconds = float(config.PIANO_COMPARE_LATENCY_SECONDS)
     latency_samples = int(round(latency_seconds * sample_rate))
-    window_seconds = float(config.PIANO_COMPARE_SINGLE_WINDOW_SECONDS)
     update_seconds = float(config.PIANO_COMPARE_UPDATE_INTERVAL_SECONDS)
-    horizons = tuple(
-        float(value) for value in config.PIANO_FIRST_TRIPLE_HORIZONS_SECONDS
-    )
-    if window_seconds <= 0 or update_seconds <= 0 or not horizons:
-        raise ValueError("分析窗、更新间隔和观察时长必须有效")
+    horizons = tuple(float(value) for value in config.PIANO_COMPARE_TIME_WINDOWS_SECONDS)
+    if update_seconds <= 0 or len(horizons) < 2:
+        raise ValueError("更新间隔和观察时长必须有效")
     if tuple(sorted(set(horizons))) != horizons or horizons[0] <= 0:
         raise ValueError("首次三连观察时长必须按升序配置且大于 0")
 
-    window_samples = int(round(window_seconds * sample_rate))
-    max_horizon = max(horizons)
-    prediction_end_times = np.arange(
-        window_seconds, max_horizon + 1e-9, update_seconds
-    )
+    seed_window = horizons[0] - update_seconds
+    if seed_window <= 0:
+        raise ValueError("首次三连观察时长之前必须留有一个首窗口")
+    prediction_windows = (seed_window,) + horizons
     counts = {}
 
     job_total = len(paradigms) * len(ALGORITHMS)
@@ -137,13 +123,12 @@ def evaluate_runs(run_paths):
                     true_index = int(epoch["true_index"])
                     sample_counts[true_index] += 1
                     predictions = []
-                    for end_after_latency in prediction_end_times:
-                        start_after_latency = end_after_latency - window_seconds
+                    for window_seconds in prediction_windows:
                         start_index = (
                             int(epoch["start_index"])
                             + latency_samples
-                            + int(round(start_after_latency * sample_rate))
                         )
+                        window_samples = int(round(window_seconds * sample_rate))
                         end_index = start_index + window_samples
                         if end_index > int(epoch["end_index"]):
                             predictions.append(None)
@@ -156,19 +141,14 @@ def evaluate_runs(run_paths):
                             predictions.append(None)
                             continue
                         predictions.append(classify_window(
-                            eeg, algorithm, frequencies, sample_rate,
-                            latency_seconds + start_after_latency,
+                            eeg, frequencies, sample_rate,
                         ))
 
                     for horizon_index, horizon in enumerate(horizons):
-                        prefix = [
-                            prediction
-                            for end_time, prediction in zip(
-                                prediction_end_times, predictions
-                            )
-                            if end_time <= horizon + 1e-9
-                        ]
+                        prefix = predictions[:horizon_index + 2]
                         first_prediction = first_three_same(prefix)
+                        if first_prediction is None:
+                            first_prediction = predictions[horizon_index + 1]
                         if first_prediction == true_index:
                             correct_counts[horizon_index, true_index] += 1
 
@@ -177,20 +157,21 @@ def evaluate_runs(run_paths):
                 "samples": sample_counts,
             }
 
-    return runs, paradigms, frequencies, horizons, window_seconds, update_seconds, latency_seconds, counts
+    return (runs, paradigms, frequencies, horizons, seed_window,
+            update_seconds, latency_seconds, counts)
 
 
 def build_report(run_paths, output_directory):
     """分析并写出包含各观察时长正负样本的 Markdown 报告。"""
-    (runs, paradigms, frequencies, horizons, window_seconds,
-     update_seconds, latency_seconds, counts) = evaluate_runs(run_paths)
+    (runs, paradigms, frequencies, horizons, seed_window, update_seconds,
+     latency_seconds, counts) = evaluate_runs(run_paths)
     reference = runs[paradigms[0]]
     metadata = reference["metadata"]
     figure, axes = plt.subplots(2, 3, figsize=(16, 9), sharey=True)
     axes = axes.ravel()
     frequency_positions = np.arange(len(frequencies))
     frequency_labels = ["{:.3f}".format(value) for value in frequencies]
-    markers = {"FBCCA": "o", "JFPM": "s"}
+    markers = {"FBCCA": "o"}
     colors = plt.get_cmap("tab10").colors
     legend_handles = []
     legend_labels = []
@@ -228,7 +209,7 @@ def build_report(run_paths, output_directory):
     figure.supylabel("首次三连确认准确率（%）")
     figure.suptitle(
         "首次连续三次相同频率输出的准确率\n"
-        "正确三连为正样本；错误三连或无三连均为负样本",
+        "每个截止时长取首次三连分类；若尚未三连则取当前累计窗分类。正确输出为正样本，错误输出为负样本",
         fontsize=14,
     )
     figure.legend(
@@ -242,14 +223,14 @@ def build_report(run_paths, output_directory):
 
     report = [
         "# 首次连续三次相同频率分类统计", "",
-        "每个试次在每个观察时长内只取首次连续三次相同分类作为输出。首次三连预测正确为正样本；首次三连预测错误或没有三连均为负样本。准确率=正样本数/该目标频率的全部有效试次数。", "",
-        "观察时长从跳过 {:.2f}s 视觉延迟后起算；每次分类使用 {:.2f}s EEG 滑动窗，每 {:.2f}s 更新一次。".format(
-            latency_seconds, window_seconds, update_seconds,
+        "每个试次在每个观察时长内取首次连续三次相同分类作为输出；若截止时仍没有三连，则取当前累计窗分类。输出正确为正样本、错误为负样本，准确率=正样本数/该目标频率的全部有效试次数。", "",
+        "观察时长从跳过 {:.2f}s 视觉延迟后起算；所有累计窗都从刺激起点截取 EEG，每 {:.2f}s 增加一次观察时长。".format(
+            latency_seconds, update_seconds,
         ),
-        "分类结果按首次三连出现时刻累计；到该窗口截止仍没有三连的试次记为负样本。", "",
+        "首个用于三连判断的累计窗为 0–{:.2f}s；后续窗口按配置递增。无三连试次使用当前截止窗的分类作为输出。".format(seed_window), "",
         "- 范式：{}".format("、".join(paradigms)),
         "- 目标频率：{} Hz".format(", ".join("{:.3f}".format(v) for v in frequencies)),
-        "- 采样率：{:g} Hz；视觉延迟：{:.2f}s；FBCCA/JFPM 谐波数：{}。".format(
+        "- 采样率：{:g} Hz；视觉延迟：{:.2f}s；FBCCA 谐波数：{}。".format(
             reference["sample_rate"], latency_seconds,
             config.PIANO_SSVEP_NUM_HARMONICS,
         ), "",

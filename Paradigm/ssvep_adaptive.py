@@ -16,6 +16,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 from config import (
+    FBCCA_NUM_FILTERBANKS, FBCCA_NUM_HARMONICS,
     CHANNEL_COUNT, SSVEP_ADAPTIVE_MIN_WINDOW_SECONDS,
     SSVEP_ADAPTIVE_UPDATE_INTERVAL_SECONDS, SSVEP_LATENCY_SECONDS,
     SSVEP_TAIL_SECONDS,
@@ -44,7 +45,8 @@ class AdaptiveFBCCAWorker(QtCore.QThread):
                 selected = list(range(min(CHANNEL_COUNT, self.eeg_data.shape[0])))
             index, scores, _ = fbcca_realtime_features(
                 self.eeg_data[selected, :], self.frequencies, self.sample_rate,
-                num_harms=4, num_fbs=4,
+                num_harms=FBCCA_NUM_HARMONICS,
+                num_fbs=FBCCA_NUM_FILTERBANKS,
             )
             finite = np.asarray(scores, dtype=np.float64)
             finite = finite[np.isfinite(finite)]

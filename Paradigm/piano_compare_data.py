@@ -57,39 +57,29 @@ class PianoCompareRecorder:
             return self.saved_path
 
         self.add_event("recording_end", end_index, reason=str(stop_reason))
-        self.output_directory.mkdir(parents=True, exist_ok=True)
-        safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id).strip("._")
+        safe_session = re.sub(r"[^\w.-]+", "_", self.session_id, flags=re.UNICODE).strip("._")
         if not safe_session:
             safe_session = "session"
-        if safe_session.isdigit():
-            dataset_index = int(safe_session)
-            if dataset_index < 1:
-                raise ValueError("数据集编号必须是大于 0 的整数")
-        else:
-            index_pattern = re.compile(
-                r"^piano_{}_([1-9][0-9]*)\.npz$".format(
-                    re.escape(self.paradigm)
-                )
+        subject_directory = self.output_directory / safe_session
+        subject_directory.mkdir(parents=True, exist_ok=True)
+        index_pattern = re.compile(
+            r"^piano_{}_([1-9][0-9]*)\.npz$".format(
+                re.escape(self.paradigm)
             )
-            existing_indices = [
-                int(match.group(1))
-                for path in self.output_directory.glob(
-                    "piano_{}_*.npz".format(self.paradigm)
-                )
-                for match in [index_pattern.match(path.name)]
-                if match is not None
-            ]
-            dataset_index = max(existing_indices, default=0) + 1
+        )
+        existing_indices = [
+            int(match.group(1))
+            for path in subject_directory.glob(
+                "piano_{}_*.npz".format(self.paradigm)
+            )
+            for match in [index_pattern.match(path.name)]
+            if match is not None
+        ]
+        dataset_index = max(existing_indices, default=0) + 1
 
-        self.saved_path = self.output_directory / "piano_{}_{}.npz".format(
+        self.saved_path = subject_directory / "piano_{}_{}.npz".format(
             self.paradigm, dataset_index
         )
-        if self.saved_path.exists():
-            raise FileExistsError(
-                "数据集文件已存在：{}；请使用新的 --compare-session 编号".format(
-                    self.saved_path
-                )
-            )
 
         if self.sample_chunks:
             eeg = np.concatenate(self.sample_chunks, axis=1)
@@ -101,6 +91,7 @@ class PianoCompareRecorder:
         metadata = dict(self.metadata)
         metadata.update({
             "session_id": self.session_id,
+            "subject_id": self.session_id,
             "dataset_index": dataset_index,
             "paradigm": self.paradigm,
             "sample_start_index": self.start_index,
