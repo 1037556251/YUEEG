@@ -1,5 +1,9 @@
 # AGENTS.md — YuEEG · Paradigm 项目说明
 
+## 本机 Python 环境
+
+本机已验证的项目解释器为 `D:\conda\envs\YuEEG\python.exe`。在本机执行 Python 命令时优先使用该解释器；项目 `.venv` 是 Conda 克隆目录，不是标准 `venv`，不能使用 `.venv\Scripts\python.exe`。
+
 本文件面向协作的 AI 编程助手，说明项目定位、架构、编码约定与禁止事项。
 动手改代码前请先读完本文件，并阅读相关源文件。
 

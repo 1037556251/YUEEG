@@ -70,11 +70,13 @@ try:
         PIANO_DISPLAY_REFRESH_RATE_HZ as DISPLAY_REFRESH_RATE_HZ,
         PIANO_MELODY_GAIN as MELODY_GAIN,
         PIANO_SSVEP_TARGET_FREQUENCIES_HZ as TARGET_FREQUENCIES_HZ,
+        PIANO_TARGET_DISPLAY_ORDER as TARGET_DISPLAY_ORDER,
         PIANO_BETA_AUDIO_DELAY_SECONDS as BETA_AUDIO_DELAY_SECONDS,
     )
 except ImportError:
     # 独立运行且无法导入项目 config.py 时使用的备用参数。
     TARGET_FREQUENCIES_HZ = (6.0, 6.67, 7.5, 8.57, 9.0, 10.0, 11.0)  # C4–B4 七个琴键对应的 SSVEP 频率，单位 Hz。
+    TARGET_DISPLAY_ORDER = (0, 1, 2, 3, 4, 5, 6)  # 屏幕位置→频率索引；独立运行时按原顺序显示。
     DISPLAY_REFRESH_RATE_HZ = 60  # 刺激循环的目标刷新率，单位 Hz；宜与显示器刷新率一致。
     DEFAULT_MELODY_ENABLED = True  # 启动时是否默认播放曲谱旋律。
     ACCOMPANIMENT_GAIN = 0.45  # 伴奏音量倍率；增大后分解和弦更响。
@@ -104,7 +106,7 @@ LIGHT_COLOR = (245, 245, 245)     # 旧式键面闪烁的亮相颜色，RGB。
 DARK_COLOR = (75, 75, 75)         # 旧式键面闪烁的暗相颜色，RGB。
 NEXT_TARGET_BG_COLOR = (255, 220, 220)  # 下一个目标琴键的背景色，RGB。
 STIMULUS_DARK_GRAY = (0, 0, 0)  # 方块/圆形刺激亮相的深色，RGB。
-STIMULUS_DIM_GRAY = NEXT_TARGET_BG_COLOR  # 方块/圆形刺激暗相的颜色，沿用目标键背景色。
+STIMULUS_DIM_COLOR = (255, 255, 255)  # 方块/圆形刺激暗相的颜色，纯白；与琴键提示色解耦。
 BLACK_COLOR = (0, 0, 0)           # 装饰黑键的固定颜色，避免随刺激闪烁。
 LABEL_COLOR = (20, 20, 20)  # 琴键音名或目标标签的默认文字颜色，RGB。
 SELECTED_BORDER_COLOR = (40, 130, 230)  # 手动选中琴键的边框颜色，RGB。
@@ -130,11 +132,13 @@ MELODY_NOTE_SECONDS = MELODY_BEAT_SECONDS * 0.92  # 默认旋律音符时长，�
 class PianoKey:
     """钢琴白键，以及映射到该键的动态和弦触发目标。"""
 
-    def __init__(self, note, frequency_hz, rect, index):
+    def __init__(self, note, frequency_hz, rect, index, position=None):
         self.note = note
         self.frequency_hz = float(frequency_hz)
         self.rect = pygame.Rect(rect)
         self.index = index
+        # 屏幕位置与频率索引解耦：position 决定横向位置与圆形刺激的纵向段位。
+        self.position = index if position is None else int(position)
 
     def draw(self, surface, elapsed_seconds, font, stimulation_active=False,
              selected=False, next_target=False, target_label=None,
@@ -143,8 +147,8 @@ class PianoKey:
         background = NEXT_TARGET_BG_COLOR if next_target else LIGHT_COLOR
         pygame.draw.rect(surface, background, self.rect)
         if target_label is not None:
-            # 按白键序号循环分配上、中、下三段：第 1 键上、第 2 键中、第 3 键下。
-            section_index = self.index % 3
+            # 按屏幕位置循环分配上、中、下三段：第 1 键上、第 2 键中、第 3 键下。
+            section_index = self.position % 3
             section_top = self.rect.top + self.rect.height * section_index // 3
             section_bottom = self.rect.top + self.rect.height * (section_index + 1) // 3
             block_area = pygame.Rect(
@@ -161,6 +165,13 @@ class PianoKey:
                 -round(block_area.width * (1.0 - PIANO_BLOCK_STIMULUS_SIZE_SCALE)),
                 -round(block_area.height * (1.0 - PIANO_BLOCK_STIMULUS_SIZE_SCALE)),
             )
+            circle_center_y = None
+            if paradigm == "circles":
+                # 圆形模式纵向仍分三段，只在中段、下段交替放置，避开顶部标签。
+                circle_section = 1 if (self.position % 2 == 0) else 2
+                circle_top = self.rect.top + self.rect.height * circle_section // 3
+                circle_bottom = self.rect.top + self.rect.height * (circle_section + 1) // 3
+                circle_center_y = (circle_top + circle_bottom) // 2
             _draw_target_marker(
                 surface, self.rect, target_label, target_frequency_hz,
                 elapsed_seconds, stimulation_active, font, marker_frame,
@@ -169,6 +180,7 @@ class PianoKey:
                 label_at_top=True,
                 paradigm=paradigm,
                 marker_at_bottom=True,
+                circle_center_y=circle_center_y,
             )
         pygame.draw.rect(surface, (25, 25, 25), self.rect, width=2)
         if selected:
@@ -179,12 +191,12 @@ def _draw_target_marker(surface, rect, label, frequency_hz, elapsed_seconds,
                         stimulation_active, font, marker_frame=None,
                         stimulus_value=None, block_area=None,
                         label_at_top=False, paradigm="circles",
-                        marker_at_bottom=False):
+                        marker_at_bottom=False, circle_center_y=None):
     """在实际琴键位置绘制目标闪烁点及根音标签。"""
     is_bright = (stimulus_value >= 128 if stimulus_value is not None else
                  (not stimulation_active or
                   (elapsed_seconds * float(frequency_hz)) % 1.0 < 0.5))
-    color = STIMULUS_DARK_GRAY if is_bright else STIMULUS_DIM_GRAY
+    color = STIMULUS_DARK_GRAY if is_bright else STIMULUS_DIM_COLOR
     center = rect.center
     radius = max(
         1, round(
@@ -196,23 +208,25 @@ def _draw_target_marker(surface, rect, label, frequency_hz, elapsed_seconds,
         # 方块刺激画在调用方指定的白键分区；未启动时保持白色，启动后黑白交替。
         if block_area is not None:
             if not stimulation_active:
-                block_color = (255, 255, 255)
+                block_color = STIMULUS_DIM_COLOR
             elif stimulus_value is not None:
                 block_color = (STIMULUS_DARK_GRAY if stimulus_value >= 128
-                               else (255, 255, 255))
+                               else STIMULUS_DIM_COLOR)
             else:
                 block_color = (STIMULUS_DARK_GRAY if is_bright
-                               else (255, 255, 255))
+                               else STIMULUS_DIM_COLOR)
             pygame.draw.rect(surface, block_color, block_area)
     elif paradigm == "circles":
-        pygame.draw.circle(surface, color, center, radius)
+        # 圆形刺激的纵向位置由调用方按中/下段交替给出，缺省时仍居中。
+        circle_center = center if circle_center_y is None else (center[0], circle_center_y)
+        pygame.draw.circle(surface, color, circle_center, radius)
         small_radius = max(1, int(radius * 0.28))
         orbit_radius = radius + small_radius * 2
         for dot_index in range(8):
             angle = math.radians(dot_index * 45 - 90)
             dot_center = (
-                round(center[0] + orbit_radius * math.cos(angle)),
-                round(center[1] + orbit_radius * math.sin(angle)),
+                round(circle_center[0] + orbit_radius * math.cos(angle)),
+                round(circle_center[1] + orbit_radius * math.sin(angle)),
             )
             pygame.draw.circle(surface, color, dot_center, small_radius)
     elif marker_frame is not None:
@@ -567,11 +581,21 @@ class SSVEP_Piano:
         key_width = self.width / 7.0
 
         keys = []
-        for index, (note, frequency) in enumerate(zip(NOTE_NAMES, TARGET_FREQUENCIES_HZ)):
-            left = round(index * key_width)
-            right = round((index + 1) * key_width)
+        for position in range(len(NOTE_NAMES)):
+            # 频率索引由显示顺序决定，屏幕位置仍从 0 递增，二者解耦。
+            frequency_index = TARGET_DISPLAY_ORDER[position]
+            left = round(position * key_width)
+            right = round((position + 1) * key_width)
             rect = pygame.Rect(left, white_y, right - left, white_height)
-            keys.append(PianoKey(note, frequency, rect, index))
+            keys.append(
+                PianoKey(
+                    NOTE_NAMES[frequency_index],
+                    TARGET_FREQUENCIES_HZ[frequency_index],
+                    rect,
+                    frequency_index,
+                    position=position,
+                )
+            )
 
         # 黑键放在相邻白键边界，使用真实钢琴的五个半音位置。
         # 边界索引表示左侧白键：C-D、D-E、F-G、G-A、A-B。

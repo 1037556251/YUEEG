@@ -1,0 +1,35 @@
+{
+  "accuracy": 0.3912087912087912,
+  "evaluated_trials": 910,
+  "total_trials": 910,
+  "groups": [
+    "piano_block_3",
+    "piano_block_4",
+    "piano_block_5",
+    "piano_block_6",
+    "piano_block_7",
+    "piano_block_8",
+    "piano_circles_3",
+    "piano_circles_4",
+    "piano_circles_5",
+    "piano_circles_6",
+    "piano_circles_7",
+    "piano_circles_8",
+    "piano_ring_3"
+  ],
+  "frequencies_hz": [
+    8.25,
+    9.167,
+    10.313,
+    11.0,
+    11.786,
+    13.75,
+    15.0
+  ],
+  "sample_rate": 500.0,
+  "window_seconds": 2.5,
+  "latency_seconds": 0.14,
+  "music_order": 20,
+  "status": "feature_parity_validated_grouped_cv",
+  "note": "MUSIC 谱使用 MATLAB pmusic 校准参考谱；矩阵输入伪谱已用同一试次对齐。交叉验证按采集文件留一，与原 MATLAB 随机试次划分不同。"
+}

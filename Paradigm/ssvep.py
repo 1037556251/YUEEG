@@ -18,14 +18,17 @@ import numpy as np
 import serial
 from PyQt5 import QtCore
 from PyQt5.QtCore import Qt, QTimer, QRectF
-from PyQt5.QtGui import QColor, QPainter, QKeySequence
-from PyQt5.QtWidgets import QApplication, QMessageBox, QShortcut, QVBoxLayout, QWidget
-from scipy.signal import iirnotch, lfilter, lfilter_zi
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QKeySequence
+from PyQt5.QtWidgets import (
+    QApplication, QAbstractItemView, QDialog, QHeaderView, QLabel, QMessageBox, QShortcut,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from scipy.signal import butter, iirnotch, lfilter, lfilter_zi, sosfilt, sosfilt_zi
 
 from src.FBCCA2 import fbcca_realtime, jfpm_realtime
 from core import FrameDecoder
 from config import (
-    BAUD_RATE, CHANNEL_COUNT, DEFAULT_PORT, SAMPLE_RATE,
+    BAUD_RATE, CHANNEL_COUNT, CHANNEL_NAMES, DEFAULT_PORT, SAMPLE_RATE,
     SSVEP_DATA_LENGTH, SSVEP_DEFAULT_CHANNEL_MAPPING,
     SSVEP_DISPLAY_REFRESH_RATE_HZ, SSVEP_LATENCY_SECONDS,
     SSVEP_NOTCH_FREQ_HZ, SSVEP_NOTCH_QUALITY_FACTOR,
@@ -45,12 +48,19 @@ from config import (
     PIANO_BETA_AUDIO_DELAY_SECONDS,
     PIANO_COMPARE_WINDOW_SECONDS, PIANO_COMPARE_UPDATE_INTERVAL_SECONDS,
     PIANO_COMPARE_CAPTURE_INTERVAL_MS, PIANO_COMPARE_DATA_DIRECTORY,
+    PIANO_COMPARE_BANDPASS_LOW_HZ, PIANO_COMPARE_BANDPASS_HIGH_HZ,
     PIANO_COMPARE_LATENCY_SECONDS, PIANO_COMPARE_TIME_WINDOWS_SECONDS,
+    PIANO_COMPARE_CONFIRMATIONS,
     PIANO_COMPARE_SINGLE_WINDOW_SECONDS, PIANO_COMPARE_SINGLE_END_SECONDS,
     PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
     PIANO_SINGLE_TARGET_FREQUENCIES_HZ, PIANO_SINGLE_TARGET_REPETITIONS,
     PIANO_SINGLE_TARGET_LATENCY_SECONDS,
-    LEADOFF_CURRENT_PEAK_A, IMPEDANCE_ACTIVE_CHANNEL_INDICES,
+    LEADOFF_CURRENT_PEAK_A, LEADOFF_FREQUENCY_HZ,
+    IMPEDANCE_ACTIVE_CHANNEL_INDICES,
+    OCCIPITAL_CHANNELS,
+    EEG_WEAR_CHECK_WINDOW_SECONDS, EEG_WEAR_CHECK_UPDATE_INTERVAL_MS,
+    EEG_WEAR_CHECK_SPECTRUM_MAX_HZ, EEG_WEAR_CHECK_SPECTRUM_TICK_INTERVAL_HZ,
+    EEG_WEAR_CHECK_SNR_NEIGHBOR_BIN_OFFSETS,
 )
 from ui.ui import initUI, refresh_serial_ports
 from stimulus_backend import FlickerBlockBackend, NewtonRingBackend
@@ -95,6 +105,13 @@ class SerialThread(QtCore.QThread):
         nyquist = 0.5 * self.sample_rate
         freq = SSVEP_NOTCH_FREQ_HZ / nyquist
         self.b_notch, self.a_notch = iirnotch(freq, SSVEP_NOTCH_QUALITY_FACTOR)
+        self.sos_bandpass = butter(
+            4, (PIANO_COMPARE_BANDPASS_LOW_HZ, PIANO_COMPARE_BANDPASS_HIGH_HZ),
+            btype="bandpass", fs=self.sample_rate, output="sos",
+        )
+        self.zi_bandpass = np.repeat(
+            sosfilt_zi(self.sos_bandpass)[:, :, np.newaxis], CHANNEL_COUNT, axis=2
+        )
 
         for i in range(CHANNEL_COUNT):
             self.zi_notch[i] = lfilter_zi(self.b_notch, self.a_notch)
@@ -215,7 +232,10 @@ class SerialThread(QtCore.QThread):
             filtered_value, self.zi_notch[i] = lfilter(
                 self.b_notch, self.a_notch, [values[i]], zi=self.zi_notch[i]
             )
-            filtered_values.append(filtered_value[0])
+            bandpassed, self.zi_bandpass[:, :, i] = sosfilt(
+                self.sos_bandpass, filtered_value, zi=self.zi_bandpass[:, :, i]
+            )
+            filtered_values.append(bandpassed[0])
 
         # O(1) 环形写入；每次覆盖最旧采样，不移动其余缓存内容。
         with self._buffer_lock:
@@ -286,7 +306,7 @@ class BlinkProcessingWorker(QtCore.QThread):
 
     def __init__(self, eeg_data, channels, frequencies, sample_rate, use_svm=False,
                  decoder_mode="fbcca", num_harms=None, num_fbs=None,
-                 phases_rad=None):
+                 phases_rad=None, sub_bands_hz=None):
         super().__init__()
         # 输入是接收线程环形缓存的快照，复制后与后续采样完全隔离。
         self.eeg_data = np.array(eeg_data, copy=True)
@@ -298,6 +318,7 @@ class BlinkProcessingWorker(QtCore.QThread):
         self.num_harms = num_harms
         self.num_fbs = num_fbs
         self.phases_rad = phases_rad
+        self.sub_bands_hz = sub_bands_hz
 
     def run(self):
         try:
@@ -339,6 +360,7 @@ class BlinkProcessingWorker(QtCore.QThread):
                                if self.num_harms is None else self.num_harms),
                     num_fbs=(FBCCA_NUM_FILTERBANKS
                              if self.num_fbs is None else self.num_fbs),
+                    sub_bands_hz=self.sub_bands_hz,
                 )
                 method = "FBCCA"
             self.result_ready.emit({
@@ -368,7 +390,9 @@ class SSVEPApp(QWidget):
         self._waiting_for_data = False
         self._warmup_required_samples = 0
         self._warmup_deadline = 0.0
+        self._normal_mode_start_index = None
         self._impedance_mode = False
+        self._wear_check_window = None
         self._impedance_timer = QTimer(self)
         self._impedance_timer.setInterval(1000)
         self._impedance_timer.timeout.connect(self._update_impedance_display)
@@ -442,7 +466,11 @@ class SSVEPApp(QWidget):
 
     def initEvent(self):
         """绑定定时器与按钮事件。"""
-        interval = max(1, int(round(1000.0 / SSVEP_DISPLAY_REFRESH_RATE_HZ)))
+        refresh_rate = (
+            PIANO_DISPLAY_REFRESH_RATE_HZ if getattr(self, "piano_mode", False)
+            else SSVEP_DISPLAY_REFRESH_RATE_HZ
+        )
+        interval = max(1, int(round(1000.0 / refresh_rate)))
         self.timer.setInterval(interval)
         self.timer.timeout.connect(self.onTimerOut)
         self.buttonAbove.clicked.connect(self._on_start_clicked)
@@ -452,6 +480,7 @@ class SSVEPApp(QWidget):
         self.buttonMode.clicked.connect(self._toggle_classifier_mode)
         self.buttonTraining.clicked.connect(self._toggle_training_capture)
         self.buttonImpedance.clicked.connect(self._toggle_impedance_observation)
+        self.buttonWearCheck.clicked.connect(self._open_wear_check_window)
         self.comboParadigm.currentIndexChanged.connect(self._on_paradigm_changed)
         self.comboDecoder.currentIndexChanged.connect(self._on_decoder_mode_changed)
 
@@ -544,6 +573,7 @@ class SSVEPApp(QWidget):
             self.serial_thread = None
 
         self._serial_connected = False
+        self._normal_mode_start_index = None
         thread = SerialThread(port, sample_rate=self.orgFs)
         thread.error_occurred.connect(self._on_serial_error)
         thread.connection_changed.connect(self._on_serial_connection_changed)
@@ -611,24 +641,43 @@ class SSVEPApp(QWidget):
 
     # ---------------- 控制 ----------------
 
+    def _open_wear_check_window(self):
+        """显示与主程序共享串口数据的独立佩戴检查窗口。"""
+        if self._wear_check_window is None:
+            self._wear_check_window = WearCheckWindow(self)
+        self._wear_check_window.show()
+        self._wear_check_window.raise_()
+        self._wear_check_window.activateWindow()
+
     def _toggle_impedance_observation(self):
         """切换 ADS1299 阻抗激励模式，并每秒更新全部通道的阻抗估算。"""
-        if self.timer.isActive() or self._waiting_for_data or self._processing_blink:
-            QMessageBox.information(self, "当前正在进行实验", "请在闪烁试次结束后再切换阻抗观察。")
-            return
         thread = self.serial_thread
         if thread is None or not thread.isRunning():
             QMessageBox.warning(self, "串口未连接", "请先连接 EEG 设备，再开启阻抗观察。")
             return
-        try:
-            if not self._impedance_mode:
-                thread.send_mode(b"2")
-                self._impedance_mode = True
-                self.buttonImpedance.setText("停止阻抗")
-                self.labelImpedance.setText("阻抗测量启动中…")
-                self._impedance_timer.start()
-            else:
+        piano_recording_active = any(
+            getattr(getattr(self, controller_name, None), "recorder", None) is not None
+            for controller_name in ("_compare_controller", "_single_target_controller")
+        )
+        if self._impedance_mode:
+            try:
                 self._stop_impedance_observation()
+            except Exception as error:
+                QMessageBox.warning(self, "阻抗模式切换失败", str(error))
+            return
+        if (self.timer.isActive() or self._waiting_for_data or
+                self._processing_blink or piano_recording_active):
+            QMessageBox.information(
+                self, "当前正在进行实验",
+                "正在采集试次或整组数据时不能开启阻抗激励；请在采集开始前或结束后测量。",
+            )
+            return
+        try:
+            thread.send_mode(b"2")
+            self._impedance_mode = True
+            self.buttonImpedance.setText("停止阻抗")
+            self.labelImpedance.setText("阻抗测量启动中…")
+            self._impedance_timer.start()
         except Exception as error:
             QMessageBox.warning(self, "阻抗模式切换失败", str(error))
 
@@ -637,6 +686,7 @@ class SSVEPApp(QWidget):
         thread = self.serial_thread
         if thread is not None and thread.isRunning():
             thread.send_mode(b"1")
+            self._normal_mode_start_index = thread.get_write_index()
         self._impedance_mode = False
         self.buttonImpedance.setText("观察阻抗")
         self.labelImpedance.setText("阻抗观察已停止")
@@ -697,6 +747,19 @@ class SSVEPApp(QWidget):
         if self._processing_blink or self._waiting_for_data:
             return
 
+        if self._impedance_mode:
+            try:
+                self._stop_impedance_observation()
+                self.labelStatus.setText(
+                    "已关闭阻抗激励；等待正常 EEG 数据后开始实验。"
+                )
+            except Exception as error:
+                QMessageBox.warning(
+                    self, "无法开始实验",
+                    "切回正常 EEG 模式失败，请检查设备连接后重试：{}".format(error),
+                )
+                return
+
         if self.serial_thread is None or not self.serial_thread.isRunning():
             if not self.comboPort.currentData():
                 # 支持先开程序后插设备：点开始时自动重新枚举串口。
@@ -737,22 +800,30 @@ class SSVEPApp(QWidget):
             return
 
         available = self.serial_thread.available_samples
-        if available >= self._warmup_required_samples:
+        ready_samples = available
+        if self._normal_mode_start_index is not None:
+            fresh_samples = max(
+                0, self.serial_thread.get_write_index() -
+                self._normal_mode_start_index,
+            )
+            ready_samples = min(available, fresh_samples)
+        if ready_samples >= self._warmup_required_samples:
             self._waiting_for_data = False
+            self._normal_mode_start_index = None
             self.buttonAbove.setEnabled(True)
             self._begin_blink_timer()
             return
 
         if time.monotonic() >= self._warmup_deadline:
             self._cancel_warmup(
-                "等待 {:.0f} 秒后仍只有 {}/{} 个有效点。".format(
-                    SSVEP_WARMUP_TIMEOUT_SECONDS, available, self._warmup_required_samples
+                    "等待 {:.0f} 秒后仍只有 {}/{} 个有效点。".format(
+                    SSVEP_WARMUP_TIMEOUT_SECONDS, ready_samples, self._warmup_required_samples
                 )
             )
             return
 
         self.labelStatus.setText(
-            "数据预热 {}/{}".format(available, self._warmup_required_samples)
+            "数据预热 {}/{}".format(ready_samples, self._warmup_required_samples)
         )
         QTimer.singleShot(50, self._poll_serial_warmup)
 
@@ -781,6 +852,27 @@ class SSVEPApp(QWidget):
         logging.info("开始刺激：范式=%s，目标频率=%s，时长=%.3fs，刷新率配置=%.3f Hz",
                      self.paradigm, self.key_fre[0], self.tlen,
                      NEWTON_RING_REFRESH_RATE_HZ)
+
+    def _log_stimulus_frame_timing(self):
+        """汇总刺激回调间隔；这是软件节拍，不代表屏幕实际发光时刻。"""
+        if not self._frame_intervals:
+            return
+        target_rate = (
+            PIANO_DISPLAY_REFRESH_RATE_HZ if getattr(self, "piano_mode", False)
+            else SSVEP_DISPLAY_REFRESH_RATE_HZ
+        )
+        expected_period = 1.0 / float(target_rate)
+        intervals = np.asarray(self._frame_intervals, dtype=np.float64)
+        measured_rate = 1.0 / float(np.mean(intervals))
+        missed = int(np.count_nonzero(intervals > expected_period * 1.5))
+        logging.info(
+            "刺激软件回调节拍：目标刷新率=%.3f Hz，实测平均=%.3f Hz，"
+            "回调间隔 P95=%.3f ms、最大=%.3f ms，疑似漏周期=%d/%d（阈值=%.3f ms）",
+            target_rate, measured_rate,
+            float(np.percentile(intervals, 95) * 1000.0),
+            float(np.max(intervals) * 1000.0), missed, len(intervals),
+            expected_period * 1.5 * 1000.0,
+        )
 
     def _stop_blink(self):
         """中途停止：只停定时器，不触发识别。"""
@@ -859,6 +951,7 @@ class SSVEPApp(QWidget):
             logging.info("刺激帧统计：帧数=%d，Qt 回调平均刷新率=%.3f Hz，配置刷新率=%.3f Hz",
                          len(self._frame_intervals) + 1, measured_rate,
                          NEWTON_RING_REFRESH_RATE_HZ)
+            self._log_stimulus_frame_timing()
             if self.paradigm == "ring":
                 estimated = [
                     frequency * measured_rate / NEWTON_RING_REFRESH_RATE_HZ
@@ -1039,6 +1132,9 @@ class PianoCompareController:
         self.window_index = 0
         self.trial_open = False
         self.saved_path = None
+        self.trial_result_index = None
+        self.prediction_streak_index = None
+        self.prediction_streak_count = 0
         self.capture_timer = QTimer(app)
         self.capture_timer.setTimerType(Qt.PreciseTimer)
         self.capture_timer.setInterval(PIANO_COMPARE_CAPTURE_INTERVAL_MS)
@@ -1082,7 +1178,10 @@ class PianoCompareController:
                 "target_frequencies_hz": app.target_frequencies(),
                 "sample_rate": float(app.orgFs),
                 "channel_indices": list(app._channel),
-                "eeg": "50 Hz notch filtered; used for online and offline FBCCA",
+                "eeg": "50 Hz notch and {:.1f}-{:.1f} Hz Butterworth bandpass filtered; used for online and offline FBCCA".format(
+                    PIANO_COMPARE_BANDPASS_LOW_HZ,
+                    PIANO_COMPARE_BANDPASS_HIGH_HZ,
+                ),
                 "eeg_raw": "unfiltered float32 frame values converted to float64 volts",
                 "online_window_seconds": float(PIANO_COMPARE_WINDOW_SECONDS),
                 "online_time_windows_seconds": list(
@@ -1104,6 +1203,24 @@ class PianoCompareController:
             )
         )
 
+    def trial_total(self):
+        """本次采集的总试次数（单目标随机按序列长度，三范式按键数×重复数）。"""
+        sequence = getattr(self, "sequence", None)
+        if getattr(self.app, "piano_single_target_mode", False) and sequence:
+            return len(sequence)
+        return len(self.app.target_labels()) * PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
+
+    def refresh_trial_label(self, status=""):
+        """常驻显示当前第几次试次，不依赖识别结果刷新。"""
+        label = getattr(self.app, "labelTrial", None)
+        if label is None:
+            return
+        total = self.trial_total()
+        if status:
+            label.setText("第 {}/{} 次 · {}".format(self.trial_number, total, status))
+        else:
+            label.setText("第 {}/{} 次".format(self.trial_number, total))
+
     def begin_trial(self, sample_index=None):
         """记录一次由空格触发的独立刺激起点。"""
         app = self.app
@@ -1118,6 +1235,9 @@ class PianoCompareController:
         self.trial_number += 1
         self.trial_id = "{}-{}".format(self.recorder.session_id, self.trial_number)
         self.window_index = 0
+        self.trial_result_index = None
+        self.prediction_streak_index = None
+        self.prediction_streak_count = 0
         self.trial_open = True
         self.record_current_target(self.stimulation_start_index)
         self.recorder.add_event(
@@ -1133,6 +1253,7 @@ class PianoCompareController:
             chord=self._current_chord(),
             paradigm=app.paradigm,
         )
+        self.refresh_trial_label("采集中")
 
     def _current_true_index(self):
         if 0 <= self.target_index < len(self.app.target_labels()):
@@ -1194,15 +1315,28 @@ class PianoCompareController:
                 app.target_labels()[self.target_index]
                 if self.target_index < len(app.target_labels()) else "全部完成"
             )
+            result_text = ""
+            result_index = getattr(self, "trial_result_index", None)
+            if (result_index is not None and
+                    0 <= int(result_index) < len(app.target_labels())):
+                correct = int(result_index) == int(self.trial_score_index)
+                result_text = " · 第 {}/{} 次 · 识别 {}（{}）".format(
+                    self.trial_number,
+                    self.trial_total(),
+                    app.target_labels()[int(result_index)],
+                    "正确" if correct else "错误",
+                )
             app.labelScore.setText(
-                "完成：白键 {}/{} 第 {}/{} 次；下一次按空格采集 {}".format(
+                "完成：白键 {}/{} 第 {}/{} 次{}；下一次按空格采集 {}".format(
                     self.trial_score_index + 1,
                     len(app.target_labels()),
                     self.trial_repeat_index + 1,
                     PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
+                    result_text,
                     next_target_label,
                 )
             )
+            self.refresh_trial_label("已完成")
 
     @property
     def sequence_complete(self):
@@ -1389,13 +1523,46 @@ class PianoCompareController:
             return
         true_index = pending.get("true_index") if pending else None
         correct = true_index is not None and int(index) == int(true_index)
-        app.labelScore.setText(
-            "白键 {} · 窗口 {:.2f}s · 识别 {}（{}）".format(
-                labels[self.trial_score_index],
-                pending["window_seconds"] if pending else 0.0,
-                labels[int(index)], "正确" if correct else "错误",
+        # 连续相同判决达到确认次数后锁定本试次最终结果，屏幕不再逐窗刷新，
+        # 避免把"当前窗口猜测"误读成"本次试次结果"。
+        if self.trial_result_index is None:
+            if int(index) == self.prediction_streak_index:
+                self.prediction_streak_count += 1
+            else:
+                self.prediction_streak_index = int(index)
+                self.prediction_streak_count = 1
+            if self.prediction_streak_count >= PIANO_COMPARE_CONFIRMATIONS:
+                self.trial_result_index = int(index)
+                if pending is not None and self.recorder is not None:
+                    self.recorder.add_event(
+                        "trial_result", pending["window_end_index"],
+                        trial_id=self.trial_id,
+                        true_index=true_index,
+                        predicted_index=int(index),
+                        correct=bool(correct),
+                        selection="first_three_same",
+                        consecutive_count=self.prediction_streak_count,
+                    )
+                app.labelScore.setText(
+                    "第 {}/{} 次 · 已确认：{}（{}）".format(
+                        self.trial_number,
+                        len(labels) * PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
+                        labels[int(index)],
+                        "正确" if correct else "错误",
+                    )
+                )
+                self.refresh_trial_label("已确认")
+        if self.trial_result_index is None:
+            app.labelScore.setText(
+                "第 {}/{} 次 · 白键 {} · 窗口 {:.2f}s · 识别 {}（{}）".format(
+                    self.trial_number,
+                    len(labels) * PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
+                    labels[self.trial_score_index],
+                    pending["window_seconds"] if pending else 0.0,
+                    labels[int(index)], "正确" if correct else "错误",
+                )
             )
-        )
+            self.refresh_trial_label()
         if pending is not None and self.recorder is not None:
             self.recorder.add_event(
                 "decision", pending["window_end_index"],
@@ -1589,9 +1756,21 @@ class PianoSingleTargetController(PianoCompareController):
             self.app.piano.single_target_completed_indices.add(completed_target)
         self._load_current_target()
         if not self.sequence_complete:
+            # 试次结束后固定显示本次的最终判决（四连确认值或末窗兜底值），
+            # 不再被“下一目标”提示冲掉。
+            result_index = getattr(self, "trial_result_index", None)
+            result_text = ""
+            if (result_index is not None and
+                    0 <= int(result_index) < len(self.app.target_labels())):
+                correct = int(result_index) == int(completed_target)
+                result_text = " · 本次识别 {}（{}）".format(
+                    self.app.target_labels()[int(result_index)],
+                    "正确" if correct else "错误",
+                )
             self.app.labelScore.setText(
-                "已完成 {}/{} 次；下一目标 {}（第 {} 次）".format(
+                "已完成 {}/{} 次{}；下一目标 {}（第 {} 次）".format(
                     self.sequence_position, len(self.sequence),
+                    result_text,
                     self.app.target_labels()[self.target_index],
                     self.target_repeat_count + 1,
                 )
@@ -1601,34 +1780,8 @@ class PianoSingleTargetController(PianoCompareController):
         if not 0 <= int(index) < 7:
             return super().on_target_recognized(index)
         prediction = int(index)
-        pending_window = (dict(self.pending_window)
-                          if self.pending_window is not None else None)
         super().on_target_recognized(prediction)
-        if self.trial_result_index is not None:
-            return
         self.last_prediction_index = prediction
-        if prediction == self.prediction_streak_index:
-            self.prediction_streak_count += 1
-        else:
-            self.prediction_streak_index = prediction
-            self.prediction_streak_count = 1
-        if self.prediction_streak_count >= 3:
-            self.trial_result_index = prediction
-            if self.recorder is not None:
-                sample_index = (
-                    pending_window["window_end_index"]
-                    if pending_window is not None else
-                    self.recorder.next_sample_index
-                )
-                self.recorder.add_event(
-                    "trial_result", sample_index,
-                    trial_id=self.trial_id,
-                    true_index=self._current_true_index(),
-                    predicted_index=prediction,
-                    correct=bool(prediction == self._current_true_index()),
-                    selection="first_three_same",
-                    consecutive_count=self.prediction_streak_count,
-                )
 
     def _sync_piano_target(self):
         self._load_current_target()
@@ -2029,11 +2182,19 @@ class PianoSSVEPApp(SSVEPApp):
             return result
         if self.count == 0:
             self._blink_started_ns = time.perf_counter_ns()
+            self._last_frame_time_ns = None
+            self._frame_intervals = []
             if self.serial_thread is not None:
                 self._trial_start_index = self.serial_thread.get_write_index()
                 if (not self.piano_compare_mode and
                         not self.piano_single_target_mode):
                     self._beta_cycle_start_index = self._trial_start_index
+        now_ns = time.perf_counter_ns()
+        if self._last_frame_time_ns is not None:
+            self._frame_intervals.append(
+                (now_ns - self._last_frame_time_ns) / 1e9
+            )
+        self._last_frame_time_ns = now_ns
         self.count += 1
         elapsed = (time.perf_counter_ns() - self._blink_started_ns) / 1e9
         for index in range(min(len(self.key_fre[0]), len(self.buttons))):
@@ -2148,6 +2309,7 @@ class PianoSSVEPApp(SSVEPApp):
 
     def _stop_blink(self):
         self._beta_timer.stop()
+        self._log_stimulus_frame_timing()
         super()._stop_blink()
         self.buttonBetaMode.setEnabled(
             not self.piano_compare_mode and not self.piano_single_target_mode
@@ -2165,6 +2327,7 @@ class PianoSSVEPApp(SSVEPApp):
 
     def end_blink(self):
         if self.piano_compare_mode or self.piano_single_target_mode:
+            self._log_stimulus_frame_timing()
             controller = (self._single_target_controller
                           if self.piano_single_target_mode
                           else self._compare_controller)
@@ -2179,7 +2342,8 @@ class PianoSSVEPApp(SSVEPApp):
                 button.changeColor(255)
             if hasattr(self, "piano"):
                 self.piano.stop_hosted_stimulation()
-            self.labelScore.setText("本次刺激结束；按空格触发下一次刺激")
+            if getattr(controller, "trial_result_index", None) is None:
+                self.labelScore.setText("本次刺激结束；按空格触发下一次刺激")
             if not self._processing_blink:
                 self._finish_blink_processing()
             controller.complete_if_ready()
@@ -2384,6 +2548,552 @@ class PianoSingleTargetRandomSSVEPApp(PianoSSVEPApp):
             self.labelScore.setText("随机单目标采集：每个目标 {} 次".format(
                 PIANO_SINGLE_TARGET_REPETITIONS
             ))
+        if hasattr(self, "labelTrial"):
+            self.labelTrial.setText("第 0/{} 次 · 按空格开始".format(
+                len(frequencies) * int(PIANO_SINGLE_TARGET_REPETITIONS)
+            ))
+
+
+class WearCheckPlot(QWidget):
+    """绘制枕区平均功率谱及全部 EEG 通道的波形和频谱。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(650)
+        self.raw = None
+        self.sample_rate = float(SAMPLE_RATE)
+        self.frequencies = []
+        self.channel_stats = []
+        self.spectra_db = []
+        self.occipital_average_spectrum_db = None
+        self.impedance_frequency = None
+        self.times = np.array([], dtype=np.float64)
+        self.message = "等待 EEG 数据流…"
+
+    def set_message(self, message):
+        self.raw = None
+        self.impedance_frequency = None
+        self.message = str(message)
+        self.update()
+
+    def set_data(self, raw, filtered, sample_rate, frequencies,
+                 impedance_frequency=None):
+        raw = np.asarray(raw, dtype=np.float64)
+        filtered = np.asarray(filtered, dtype=np.float64)
+        if (raw.ndim != 2 or raw.shape[0] != CHANNEL_COUNT or raw.shape[1] < 16 or
+                filtered.shape != raw.shape):
+            self.set_message("EEG 数据形状无效")
+            return
+        self.raw = raw
+        self.sample_rate = float(sample_rate)
+        self.frequencies = list(frequencies)
+        self.impedance_frequency = impedance_frequency
+        self.times = np.arange(raw.shape[1], dtype=np.float64) / self.sample_rate
+        self.channel_stats = []
+        self.spectra_db = []
+        filtered_channel_psd = []
+        window = np.hanning(raw.shape[1])
+        scale = self.sample_rate * max(float(np.sum(window * window)), 1e-20)
+        bins = np.fft.rfftfreq(raw.shape[1], d=1.0 / self.sample_rate)
+        for channel, channel_data in enumerate(raw):
+            centered = channel_data - np.median(channel_data)
+            centered_uv = centered * 1e6
+            rms_uv = float(np.sqrt(np.mean(centered_uv * centered_uv)))
+            span_uv = float(
+                np.percentile(centered_uv, 99) - np.percentile(centered_uv, 1)
+            )
+            peak_to_peak_uv = float(np.max(centered_uv) - np.min(centered_uv))
+            spectrum = np.abs(np.fft.rfft(centered * window)) ** 2 / scale
+            if spectrum.size > 2:
+                spectrum[1:-1] *= 2.0
+            spectrum_uv = spectrum * 1e12
+            spectrum_db = 10.0 * np.log10(
+                np.maximum(spectrum_uv, np.finfo(np.float64).tiny)
+            )
+            self.channel_stats.append((rms_uv, span_uv, peak_to_peak_uv))
+            self.spectra_db.append((bins, spectrum_db))
+            filtered_channel = filtered[channel]
+            filtered_centered = filtered_channel - np.median(filtered_channel)
+            filtered_spectrum = np.abs(
+                np.fft.rfft(filtered_centered * window)
+            ) ** 2 / scale
+            if filtered_spectrum.size > 2:
+                filtered_spectrum[1:-1] *= 2.0
+            filtered_channel_psd.append(filtered_spectrum)
+
+        occipital_rows = [int(OCCIPITAL_CHANNELS[name])
+                          for name in ("O1", "Oz", "O2")]
+        average_psd = np.mean(
+            np.asarray(filtered_channel_psd)[occipital_rows], axis=0
+        )
+        self.occipital_average_spectrum_db = 10.0 * np.log10(
+            np.maximum(average_psd * 1e12, np.finfo(np.float64).tiny)
+        )
+        self.message = ""
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#151A20"))
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QColor("#E6EAF0"))
+        title = (
+            "阻抗测量中：枕区平均功率谱（O1/Oz/O2；50 Hz 陷波后；橙线={:.1f} Hz LOFF）"
+            .format(self.impedance_frequency)
+            if self.impedance_frequency is not None else
+            "枕区平均功率谱（O1/Oz/O2；50 Hz 陷波后，dB µV²/Hz；灰线=目标基频，橙线=50 Hz）"
+        )
+        painter.drawText(QRectF(12, 5, self.width() - 24, 23),
+                         Qt.AlignLeft | Qt.AlignVCenter, title)
+        if self.raw is None:
+            painter.setPen(QColor("#AAB2BD"))
+            painter.drawText(self.rect(), Qt.AlignCenter, self.message)
+            painter.end()
+            return
+
+        margin_left = 112.0
+        margin_right = 16.0
+        plot_gap = 34.0
+        usable_width = self.width() - margin_left - margin_right - plot_gap
+        wave_left = margin_left
+        wave_right = wave_left + usable_width * 0.49
+        spec_left = wave_right + plot_gap
+        spec_right = self.width() - margin_right
+        average_left = margin_left
+        average_right = self.width() - margin_right
+        average_top = 31.0
+        average_bottom = 131.0
+        top = 170.0
+        bottom = self.height() - 28.0
+        row_height = max(1.0, (bottom - top) / float(CHANNEL_COUNT))
+        wave_color = QColor("#4CC2C4")
+        spectrum_color = QColor("#E8B04B")
+        grid_color = QColor("#303842")
+        labels = CHANNEL_NAMES
+        max_time = self.times[-1] if self.times.size else 0.0
+        max_freq = min(EEG_WEAR_CHECK_SPECTRUM_MAX_HZ, self.sample_rate / 2.0)
+        spectrum_ticks = np.arange(
+            0.0, max_freq + EEG_WEAR_CHECK_SPECTRUM_TICK_INTERVAL_HZ * 0.5,
+            EEG_WEAR_CHECK_SPECTRUM_TICK_INTERVAL_HZ,
+        )
+
+        if self.occipital_average_spectrum_db is not None:
+            bins = np.fft.rfftfreq(self.raw.shape[1], d=1.0 / self.sample_rate)
+            visible = (bins >= 0.0) & (bins <= max_freq)
+            visible_bins = bins[visible]
+            values = self.occipital_average_spectrum_db[visible]
+            low_db = float(np.percentile(values, 5))
+            high_db = float(np.max(values))
+            if high_db - low_db < 12.0:
+                low_db -= 6.0
+                high_db += 6.0
+            painter.setPen(QPen(grid_color, 1))
+            for fraction in (0.0, 0.5, 1.0):
+                y_grid = average_top + fraction * (average_bottom - average_top)
+                painter.drawLine(int(average_left), int(y_grid),
+                                 int(average_right), int(y_grid))
+            for tick_frequency in spectrum_ticks:
+                x = average_left + tick_frequency / max_freq * (average_right - average_left)
+                painter.drawLine(int(x), int(average_top), int(x), int(average_bottom))
+            for target in self.frequencies:
+                if 0 < target < max_freq:
+                    x = average_left + target / max_freq * (average_right - average_left)
+                    painter.setPen(QPen(QColor("#657180"), 1, Qt.DotLine))
+                    painter.drawLine(int(x), int(average_top), int(x), int(average_bottom))
+            marker_frequency = (
+                float(self.impedance_frequency)
+                if self.impedance_frequency is not None else 50.0
+            )
+            if 0.0 < marker_frequency < max_freq:
+                x = average_left + marker_frequency / max_freq * (average_right - average_left)
+                painter.setPen(QPen(QColor("#E87522"), 1, Qt.DashLine))
+                painter.drawLine(int(x), int(average_top), int(x), int(average_bottom))
+
+            average_path = QPainterPath()
+            for point_index, (frequency, value) in enumerate(zip(visible_bins, values)):
+                x = average_left + float(frequency) / max_freq * (average_right - average_left)
+                clipped = min(high_db, max(low_db, float(value)))
+                y = average_bottom - (clipped - low_db) / (high_db - low_db) * (
+                    average_bottom - average_top
+                )
+                if point_index == 0:
+                    average_path.moveTo(x, y)
+                else:
+                    average_path.lineTo(x, y)
+            painter.save()
+            painter.setClipRect(QRectF(
+                average_left, average_top,
+                average_right - average_left, average_bottom - average_top,
+            ))
+            painter.setPen(QPen(QColor("#4CC2C4"), 1.6))
+            painter.drawPath(average_path)
+            painter.restore()
+
+            painter.setPen(QColor("#9AA6B2"))
+            painter.drawText(QRectF(3, average_top, margin_left - 9, 18),
+                             Qt.AlignRight | Qt.AlignVCenter,
+                             "{:.0f}".format(high_db))
+            painter.drawText(QRectF(3, average_bottom - 18, margin_left - 9, 18),
+                             Qt.AlignRight | Qt.AlignVCenter,
+                             "{:.0f}".format(low_db))
+            for tick_frequency in spectrum_ticks:
+                x = average_left + tick_frequency / max_freq * (average_right - average_left)
+                painter.drawText(QRectF(x - 21, average_bottom + 1, 42, 16),
+                                 Qt.AlignCenter, "{:.0f}".format(tick_frequency))
+
+        painter.setPen(QColor("#E6EAF0"))
+        painter.drawText(QRectF(12, 151, self.width() - 24, 16),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         "逐通道：波形未滤波（µV）                         频谱未滤波（dB µV²/Hz；灰虚线=目标基频）")
+
+        for channel in range(CHANNEL_COUNT):
+            y_top = top + channel * row_height
+            y_bottom = y_top + row_height - 2
+            y_mid = (y_top + y_bottom) / 2.0
+            painter.setPen(QColor("#D4DCE6"))
+            rms_uv, span_uv, peak_to_peak_uv = self.channel_stats[channel]
+            painter.drawText(
+                QRectF(10, y_top, margin_left - 15, row_height),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                "CH{} {}\nRMS {:.1f} µV\nP99-P1 {:.1f}\nP2P {:.1f}".format(
+                    channel + 1, labels[channel], rms_uv, span_uv, peak_to_peak_uv
+                ),
+            )
+            painter.setPen(QPen(grid_color, 1))
+            for fraction in (0.0, 0.5, 1.0):
+                y_grid = y_top + fraction * (y_bottom - y_top)
+                painter.drawLine(int(wave_left), int(y_grid), int(wave_right), int(y_grid))
+                painter.drawLine(int(spec_left), int(y_grid), int(spec_right), int(y_grid))
+            for tick in range(5):
+                wave_x = wave_left + tick * (wave_right - wave_left) / 4.0
+                painter.drawLine(int(wave_x), int(y_top), int(wave_x), int(y_bottom))
+            for tick_frequency in spectrum_ticks:
+                spec_x = spec_left + tick_frequency / max_freq * (spec_right - spec_left)
+                painter.drawLine(int(spec_x), int(y_top), int(spec_x), int(y_bottom))
+            painter.drawLine(int(wave_left), int(y_mid), int(wave_right), int(y_mid))
+
+            signal_uv = (self.raw[channel] - np.median(self.raw[channel])) * 1e6
+            plot_limit = max(10.0, float(np.percentile(np.abs(signal_uv), 99.5)))
+            painter.setPen(QColor("#8793A1"))
+            painter.drawText(QRectF(wave_left + 3, y_top + 1, 95, 13),
+                             Qt.AlignLeft | Qt.AlignVCenter,
+                             "量程 ±{:.0f} µV".format(plot_limit))
+            stride = max(1, int(math.ceil(signal_uv.size / max(300.0, wave_right - wave_left))))
+            wave = signal_uv[::stride]
+            wave_path = QPainterPath()
+            for point_index, value in enumerate(wave):
+                x = wave_left + (point_index * stride / max(1, signal_uv.size - 1)) * (wave_right - wave_left)
+                y = y_mid - (float(value) / plot_limit) * (y_bottom - y_top) * 0.46
+                if point_index == 0:
+                    wave_path.moveTo(x, y)
+                else:
+                    wave_path.lineTo(x, y)
+            painter.save()
+            painter.setClipRect(QRectF(wave_left, y_top, wave_right - wave_left, y_bottom - y_top))
+            painter.setPen(QPen(wave_color, 1.0))
+            painter.drawPath(wave_path)
+            painter.restore()
+
+            bins, spectrum_db = self.spectra_db[channel]
+            visible = (bins >= 0.0) & (bins <= max_freq)
+            values = spectrum_db[visible]
+            visible_bins = bins[visible]
+            if values.size:
+                low_db = float(np.percentile(values, 5))
+                high_db = float(np.max(values))
+                if high_db - low_db < 12.0:
+                    low_db -= 6.0
+                    high_db += 6.0
+                spectrum_path = QPainterPath()
+                for point_index, (freq, value) in enumerate(zip(visible_bins, values)):
+                    x = spec_left + (float(freq) / max_freq) * (spec_right - spec_left)
+                    clipped = min(high_db, max(low_db, float(value)))
+                    y = y_bottom - (clipped - low_db) / (high_db - low_db) * (y_bottom - y_top)
+                    if point_index == 0:
+                        spectrum_path.moveTo(x, y)
+                    else:
+                        spectrum_path.lineTo(x, y)
+                painter.save()
+                painter.setClipRect(QRectF(spec_left, y_top, spec_right - spec_left, y_bottom - y_top))
+                painter.setPen(QPen(spectrum_color, 1.2))
+                painter.drawPath(spectrum_path)
+                # 竖线标出当前候选基频，供逐通道查看峰值是否对准目标频率。
+                painter.setPen(QPen(QColor("#E87522"), 1, Qt.DashLine)
+                               if self.impedance_frequency is not None else
+                               QPen(QColor("#657180"), 1, Qt.DotLine))
+                for target in self.frequencies:
+                    if 0 < target < max_freq:
+                        x = spec_left + target / max_freq * (spec_right - spec_left)
+                        painter.drawLine(int(x), int(y_top), int(x), int(y_bottom))
+                if self.impedance_frequency is not None and 0 < self.impedance_frequency < max_freq:
+                    x = spec_left + self.impedance_frequency / max_freq * (spec_right - spec_left)
+                    painter.drawLine(int(x), int(y_top), int(x), int(y_bottom))
+                painter.restore()
+
+            if channel == CHANNEL_COUNT - 1:
+                painter.setPen(QColor("#9AA6B2"))
+                for tick in range(5):
+                    x = wave_left + tick * (wave_right - wave_left) / 4.0
+                    seconds = -max_time + tick * max_time / 4.0
+                    painter.drawText(QRectF(x - 22, y_bottom + 1, 44, 16),
+                                     Qt.AlignCenter, "{:.0f}".format(seconds))
+                for tick_frequency in spectrum_ticks:
+                    x = spec_left + tick_frequency / max_freq * (spec_right - spec_left)
+                    painter.drawText(QRectF(x - 22, y_bottom + 1, 44, 16),
+                                     Qt.AlignCenter, "{:.0f}".format(tick_frequency))
+
+        painter.setPen(QColor("#9AA6B2"))
+        painter.drawText(QRectF(wave_left, self.height() - 20, wave_right - wave_left, 18),
+                         Qt.AlignCenter, "相对当前时刻的时间（秒）")
+        painter.drawText(QRectF(spec_left, self.height() - 20, spec_right - spec_left, 18),
+                         Qt.AlignCenter, "频率（Hz）")
+        painter.end()
+
+
+class WearCheckWindow(QDialog):
+    """主程序串口数据的非模态佩戴检查窗口，不另开串口。"""
+
+    def __init__(self, app_window):
+        super().__init__(app_window, Qt.Window)
+        self.app_window = app_window
+        self._impedance_mode_seen = False
+        self._impedance_start_index = None
+        self._normal_eeg_start_index = None
+        self.setWindowTitle("YuEEG · EEG 佩戴与信号检查")
+        self.resize(1540, 1030)
+        self.setMinimumSize(1100, 760)
+        self.setStyleSheet(
+            "QDialog { background: #101317; color: #E6EAF0; }"
+            "QTableWidget { background: #151A20; color: #E6EAF0; "
+            "gridline-color: #303842; selection-background-color: #263844; }"
+            "QHeaderView::section { background: #202830; color: #D4DCE6; "
+            "padding: 5px; border: 1px solid #303842; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(7)
+        self.status_label = QLabel("等待 EEG 数据流…")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("font-size: 14px; color: #C9D3E0;")
+        layout.addWidget(self.status_label)
+        self.table = QTableWidget(CHANNEL_COUNT, 4, self)
+        self._target_headers = None
+        self._update_target_headers()
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.setFixedHeight(275)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(self.table)
+        self.plot = WearCheckPlot(self)
+        layout.addWidget(self.plot, 1)
+        self.hint_label = QLabel(
+            "逐通道波形/频谱显示未滤波数据；枕区平均功率谱和 SNR 使用主程序 50 Hz 陷波后的数据。"
+            " SNR 是目标频率及谐波相对邻频背景的谱峰值（背景排除了本组候选频率及其谐波），"
+            "不是分类概率；无闪烁时仅作静息基线参考。"
+        )
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet("color: #93A1B3; font-size: 12px;")
+        layout.addWidget(self.hint_label)
+        self.timer = QTimer(self)
+        self.timer.setInterval(EEG_WEAR_CHECK_UPDATE_INTERVAL_MS)
+        self.timer.timeout.connect(self.refresh_data)
+
+    @staticmethod
+    def _target_snr_db(eeg, sample_rate, target_frequency, harmonics,
+                       all_target_frequencies):
+        sample_count = eeg.size
+        if sample_count < 128:
+            return float("nan")
+        centered = eeg - np.mean(eeg)
+        window = np.hanning(sample_count)
+        spectrum = np.abs(np.fft.rfft(centered * window)) ** 2
+        frequencies = np.fft.rfftfreq(sample_count, d=1.0 / sample_rate)
+        if frequencies.size < 2:
+            return float("nan")
+        bin_width = frequencies[1] - frequencies[0]
+        target_bins = {
+            int(round(float(other_frequency) * harmonic / bin_width))
+            for other_frequency in all_target_frequencies
+            for harmonic in range(1, int(harmonics) + 1)
+            if float(other_frequency) * harmonic < frequencies[-1]
+        }
+        scores = []
+        tiny = np.finfo(np.float64).tiny
+        for harmonic in range(1, int(harmonics) + 1):
+            target = float(target_frequency) * harmonic
+            if target >= frequencies[-1]:
+                continue
+            center = int(round(target / bin_width))
+            noise_indices = [center + shift
+                             for shift in EEG_WEAR_CHECK_SNR_NEIGHBOR_BIN_OFFSETS
+                             if (0 <= center + shift < spectrum.size and
+                                 all(abs(center + shift - target_bin) > 1
+                                     for target_bin in target_bins))]
+            if not noise_indices:
+                continue
+            signal_power = float(np.interp(target, frequencies, spectrum))
+            noise_power = float(np.mean(spectrum[noise_indices]))
+            scores.append(10.0 * np.log10(max(signal_power, tiny) /
+                                          max(noise_power, tiny)))
+        return float(np.mean(scores)) if scores else float("nan")
+
+    def _set_status(self, text, warning=False):
+        color = "#E8B04B" if warning else "#C9D3E0"
+        self.status_label.setStyleSheet("font-size: 14px; color: {};".format(color))
+        self.status_label.setText(text)
+
+    def _update_target_headers(self):
+        frequencies = self.app_window.target_frequencies()
+        labels = self.app_window.target_labels()
+        headers = ["通道", "RMS (µV)", "P99-P1 (µV)", "P2P (µV)"]
+        headers.extend("{} {:.3f} Hz SNR".format(label, frequency)
+                       for label, frequency in zip(labels, frequencies))
+        signature = tuple(headers)
+        if signature != self._target_headers:
+            self._target_headers = signature
+            self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+        return frequencies, labels
+
+    def _clear_table(self, text):
+        for row in range(CHANNEL_COUNT):
+            for column in range(self.table.columnCount()):
+                item = QTableWidgetItem("—" if column == 0 else text)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, column, item)
+
+    def refresh_data(self):
+        thread = self.app_window.serial_thread
+        if thread is None or not thread.isRunning():
+            self._impedance_mode_seen = False
+            self._impedance_start_index = None
+            self._normal_eeg_start_index = None
+            self._set_status("串口未连接：请先在主窗口连接 EEG 设备。", warning=True)
+            self.plot.set_message("等待 EEG 数据流…")
+            self._clear_table("—")
+            return
+        if self.app_window._impedance_mode:
+            if not self._impedance_mode_seen:
+                self._impedance_start_index = thread.get_write_index()
+            self._impedance_mode_seen = True
+            self._normal_eeg_start_index = None
+            sample_count = int(round(
+                float(self.app_window.orgFs) * EEG_WEAR_CHECK_WINDOW_SECONDS
+            ))
+            end_index = thread.get_write_index()
+            fresh_samples = max(0, end_index - self._impedance_start_index)
+            if fresh_samples < sample_count:
+                self._set_status(
+                    "阻抗激励中：当前不是正常 EEG；正在积累新数据 {:.1f}/{:.1f} 秒。"
+                    "图表将标出 {:.1f} Hz LOFF 频率。".format(
+                        fresh_samples / float(self.app_window.orgFs),
+                        EEG_WEAR_CHECK_WINDOW_SECONDS, LEADOFF_FREQUENCY_HZ,
+                    ),
+                    warning=True,
+                )
+                self.plot.set_message("阻抗激励中；等待 {:.1f} 秒新数据".format(
+                    EEG_WEAR_CHECK_WINDOW_SECONDS,
+                ))
+                self._clear_table("阻抗预热")
+                return
+            start_index = max(end_index - sample_count, self._impedance_start_index)
+            try:
+                raw = thread.get_raw_data_range(start_index, sample_count)
+                filtered = thread.get_data_range(start_index, sample_count)
+            except (RuntimeError, ValueError):
+                return
+            stats = thread.stats_snapshot()
+            self._set_status(
+                "阻抗激励中（不是正常 EEG）：Fs {:.0f} Hz；窗口 {:.1f} 秒；"
+                "橙线标出 {:.1f} Hz LOFF。此数据仅用于观察阻抗激励峰，不用于 SSVEP 判读。"
+                " 帧尾错误 {}；NaN/Inf 帧 {}。".format(
+                    self.app_window.orgFs, EEG_WEAR_CHECK_WINDOW_SECONDS,
+                    LEADOFF_FREQUENCY_HZ, stats["tail_error_frames"],
+                    stats["nan_inf_frames"],
+                ),
+                warning=True,
+            )
+            self._clear_table("阻抗模式")
+            self.plot.set_data(
+                raw, filtered, self.app_window.orgFs, (),
+                impedance_frequency=LEADOFF_FREQUENCY_HZ,
+            )
+            return
+
+        sample_count = int(round(
+            float(self.app_window.orgFs) * EEG_WEAR_CHECK_WINDOW_SECONDS
+        ))
+        end_index = thread.get_write_index()
+        if self._impedance_mode_seen:
+            self._impedance_mode_seen = False
+            self._impedance_start_index = None
+            self._normal_eeg_start_index = end_index
+        available = min(thread.available_samples, end_index)
+        fresh_samples = (
+            max(0, end_index - self._normal_eeg_start_index)
+            if self._normal_eeg_start_index is not None else available
+        )
+        if fresh_samples < sample_count:
+            self._set_status("正常 EEG 数据预热：{:.1f}/{:.1f} 秒".format(
+                min(fresh_samples, sample_count) / float(self.app_window.orgFs),
+                EEG_WEAR_CHECK_WINDOW_SECONDS,
+            ), warning=True)
+            self.plot.set_message("至少积累 {:.1f} 秒 EEG 后开始绘图".format(
+                EEG_WEAR_CHECK_WINDOW_SECONDS,
+            ))
+            self._clear_table("预热")
+            return
+        start_index = max(end_index - sample_count, self._normal_eeg_start_index or 0)
+        self._normal_eeg_start_index = None
+        try:
+            raw = thread.get_raw_data_range(start_index, sample_count)
+            filtered = thread.get_data_range(start_index, sample_count)
+        except (RuntimeError, ValueError):
+            return
+
+        stats = thread.stats_snapshot()
+        self._set_status(
+            "实时 EEG：Fs {:.0f} Hz；有效帧 {}；帧尾错误 {}；NaN/Inf 帧 {}。"
+            " 监视窗 {:.1f} 秒。".format(
+                self.app_window.orgFs, stats["valid_frames"],
+                stats["tail_error_frames"], stats["nan_inf_frames"],
+                EEG_WEAR_CHECK_WINDOW_SECONDS,
+            ),
+            warning=bool(stats["tail_error_frames"] or stats["nan_inf_frames"]),
+        )
+        frequencies, labels = self._update_target_headers()
+        harmonics = (PIANO_SSVEP_NUM_HARMONICS
+                     if getattr(self.app_window, "piano_mode", False)
+                     else FBCCA_NUM_HARMONICS)
+        for channel in range(CHANNEL_COUNT):
+            centered_uv = (raw[channel] - np.median(raw[channel])) * 1e6
+            rms = float(np.sqrt(np.mean(centered_uv ** 2)))
+            span = float(np.percentile(centered_uv, 99) - np.percentile(centered_uv, 1))
+            peak_to_peak = float(np.max(centered_uv) - np.min(centered_uv))
+            values = ["CH{} {}".format(channel + 1, CHANNEL_NAMES[channel]),
+                      "{:.1f}".format(rms), "{:.1f}".format(span),
+                      "{:.1f}".format(peak_to_peak)]
+            for frequency in frequencies:
+                snr = self._target_snr_db(
+                    filtered[channel], self.app_window.orgFs, frequency,
+                    harmonics, frequencies,
+                )
+                values.append("{:.1f}".format(snr) if np.isfinite(snr) else "—")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(channel, column, item)
+        self.plot.set_data(raw, filtered, self.app_window.orgFs, frequencies)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.start()
+        self.refresh_data()
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        super().closeEvent(event)
 
 
 class SSVEPMonitorApp(SSVEPApp):

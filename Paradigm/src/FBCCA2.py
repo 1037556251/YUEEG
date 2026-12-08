@@ -1,3 +1,5 @@
+"""FBCCA 信号处理核心：构造参考信号与滤波器组，并执行实时/离线频率识别。"""
+
 from fractions import Fraction
 
 from scipy.signal import butter, lfilter, resample_poly
@@ -23,7 +25,7 @@ def filterbank(eeg, samp_rate, num_fbs=None, sub_bands_hz=None):
     """把 EEG 拆成多个子带（原 src/filterbank.py，唯一调用者就是本模块）。"""
     bands = tuple(FBCCA_SUB_BANDS_HZ if sub_bands_hz is None else sub_bands_hz)
     if num_fbs is None:
-        num_fbs = FBCCA_NUM_FILTERBANKS
+        num_fbs = FBCCA_NUM_FILTERBANKS if sub_bands_hz is None else len(bands)
     if (not isinstance(num_fbs, (int, np.integer)) or
             not 1 <= num_fbs <= len(bands)):
         raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
@@ -167,7 +169,8 @@ def downsample(data, original_fs, target_fs):
     return resample_poly(data, ratio.numerator, ratio.denominator, axis=1)
 
 
-def fbcca_realtime(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
+def fbcca_realtime(data, list_freqs, org_fs, num_harms=None, num_fbs=None,
+                   sub_bands_hz=None):
     target_fs =500 # 算法参考采样率
     data = np.asarray(data, dtype=np.float64)
     frequencies = np.asarray(list_freqs, dtype=np.float64)
@@ -187,10 +190,11 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
         num_harms = FBCCA_NUM_HARMONICS
     if not isinstance(num_harms, (int, np.integer)) or num_harms < 1:
         raise ValueError("谐波数量必须是正整数")
+    bands = tuple(FBCCA_SUB_BANDS_HZ if sub_bands_hz is None else sub_bands_hz)
     if num_fbs is None:
-        num_fbs = FBCCA_NUM_FILTERBANKS
+        num_fbs = FBCCA_NUM_FILTERBANKS if sub_bands_hz is None else len(bands)
     if (not isinstance(num_fbs, (int, np.integer)) or
-            not 1 <= num_fbs <= len(FBCCA_SUB_BANDS_HZ)):
+            not 1 <= num_fbs <= len(bands)):
         raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
     if not np.isfinite(org_fs) or org_fs <= 0:
         raise ValueError("原始采样率必须是正数")
@@ -206,7 +210,7 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
     y_ref = cca_reference(frequencies, target_fs, data.shape[1], num_harms)
     r = np.full((num_fbs, len(frequencies)), np.nan, dtype=np.float64)
 
-    fbdata = filterbank(data, target_fs, num_fbs, FBCCA_SUB_BANDS_HZ)
+    fbdata = filterbank(data, target_fs, num_fbs, bands)
 
     for fb_i in range(num_fbs):
         testdata = fbdata[fb_i]
@@ -228,7 +232,8 @@ def fbcca_realtime(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
     return result, float(rho[result])
 
 
-def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=None):
+def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=None,
+                            sub_bands_hz=None):
     """返回 FBCCA 预测索引、融合分数向量和各子带分数矩阵。"""
     target_fs = 500
     data = np.asarray(data, dtype=np.float64)
@@ -249,10 +254,11 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=No
         num_harms = FBCCA_NUM_HARMONICS
     if not isinstance(num_harms, (int, np.integer)) or num_harms < 1:
         raise ValueError("谐波数量必须是正整数")
+    bands = tuple(FBCCA_SUB_BANDS_HZ if sub_bands_hz is None else sub_bands_hz)
     if num_fbs is None:
-        num_fbs = FBCCA_NUM_FILTERBANKS
+        num_fbs = FBCCA_NUM_FILTERBANKS if sub_bands_hz is None else len(bands)
     if (not isinstance(num_fbs, (int, np.integer)) or
-            not 1 <= num_fbs <= len(FBCCA_SUB_BANDS_HZ)):
+            not 1 <= num_fbs <= len(bands)):
         raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
     if not np.isfinite(org_fs) or org_fs <= 0:
         raise ValueError("原始采样率必须是正数")
@@ -266,7 +272,7 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=No
     weights = np.asarray([math.pow(i, -1.25) + 0.25 for i in range(1, num_fbs + 1)])
     references = cca_reference(frequencies, target_fs, data.shape[1], num_harms)
     subband_scores = np.full((num_fbs, len(frequencies)), np.nan, dtype=np.float64)
-    filtered = filterbank(data, target_fs, num_fbs, FBCCA_SUB_BANDS_HZ)
+    filtered = filterbank(data, target_fs, num_fbs, bands)
     for band_index in range(num_fbs):
         _, scores = my_cca(filtered[band_index], references)
         subband_scores[band_index] = scores
@@ -281,16 +287,18 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=No
 
 
 def jfpm_realtime(data, list_freqs, org_fs, phases_rad,
-                  num_harms=None, num_fbs=None):
+                  num_harms=None, num_fbs=None, sub_bands_hz=None):
     """实验性相位敏感 CCA：每个目标用固定相位的单路谐波参考。"""
     data = np.asarray(data, dtype=np.float64)
     frequencies = np.asarray(list_freqs, dtype=np.float64)
     phases = np.asarray(phases_rad, dtype=np.float64)
     target_fs = 500
     num_harms = FBCCA_NUM_HARMONICS if num_harms is None else num_harms
-    num_fbs = FBCCA_NUM_FILTERBANKS if num_fbs is None else num_fbs
+    bands = tuple(FBCCA_SUB_BANDS_HZ if sub_bands_hz is None else sub_bands_hz)
+    num_fbs = (FBCCA_NUM_FILTERBANKS if (num_fbs is None and sub_bands_hz is None)
+               else (len(bands) if num_fbs is None else num_fbs))
     if (not isinstance(num_fbs, (int, np.integer)) or
-            not 1 <= num_fbs <= len(FBCCA_SUB_BANDS_HZ)):
+            not 1 <= num_fbs <= len(bands)):
         raise ValueError("滤波器组数量必须在已配置的子带数量范围内")
     if (frequencies.ndim != 1 or phases.shape != frequencies.shape or
             frequencies.size == 0 or not np.isfinite(frequencies).all() or

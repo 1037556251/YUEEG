@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import butter, iirnotch, sosfiltfilt, tf2sos
 import matplotlib
 
 matplotlib.use("Agg")
@@ -505,6 +506,37 @@ def load_run(path, expected_paradigm):
             )
         )
 
+    # 新采集文件的 eeg 已在采集线程完成带通；旧文件从原始 EEG 补做同一滤波。
+    filter_description = str(metadata.get("eeg", "")).lower()
+    has_bandpass = "bandpass" in filter_description or "带通" in filter_description
+    if has_bandpass:
+        applied_filter = metadata.get("eeg", "NPZ eeg（已带通）")
+    else:
+        if not 0 < config.PIANO_COMPARE_BANDPASS_LOW_HZ < config.PIANO_COMPARE_BANDPASS_HIGH_HZ < sample_rate / 2:
+            raise ValueError("钢琴对比带通频率必须位于 0 至奈奎斯特频率之间")
+        notch_b, notch_a = iirnotch(
+            config.SSVEP_NOTCH_FREQ_HZ,
+            config.SSVEP_NOTCH_QUALITY_FACTOR,
+            fs=sample_rate,
+        )
+        notch_sos = tf2sos(notch_b, notch_a)
+        bandpass_sos = butter(
+            4,
+            (config.PIANO_COMPARE_BANDPASS_LOW_HZ,
+             config.PIANO_COMPARE_BANDPASS_HIGH_HZ),
+            btype="bandpass", fs=sample_rate, output="sos",
+        )
+        try:
+            eeg = sosfiltfilt(notch_sos, eeg_raw, axis=1)
+            eeg = sosfiltfilt(bandpass_sos, eeg, axis=1)
+        except ValueError as error:
+            raise ValueError("NPZ EEG 数据过短，无法执行零相位带通滤波：{}".format(error))
+        applied_filter = "NPZ eeg_raw + {:.1f} Hz 陷波 + {:.1f}–{:.1f} Hz 四阶 Butterworth 零相位带通".format(
+            config.SSVEP_NOTCH_FREQ_HZ,
+            config.PIANO_COMPARE_BANDPASS_LOW_HZ,
+            config.PIANO_COMPARE_BANDPASS_HIGH_HZ,
+        )
+
     open_epochs = {}
     target_metadata = {}
     epochs = []
@@ -560,6 +592,7 @@ def load_run(path, expected_paradigm):
     return {
         "path": Path(path), "eeg": eeg, "eeg_raw": eeg_raw, "events": events,
         "metadata": metadata, "sample_rate": sample_rate, "epochs": epochs,
+        "applied_filter": applied_filter,
     }
 
 
@@ -700,7 +733,8 @@ def compare_runs(run_paths, output_prefix):
                     )
                 predicted_index, score = fbcca_realtime(
                     eeg, frequencies, sample_rate,
-                    num_harms=config.PIANO_SSVEP_NUM_HARMONICS
+                    num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                    num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
                 )
                 predicted_index = int(predicted_index)
                 true_index = int(epoch["true_index"])
@@ -833,6 +867,7 @@ def compare_runs(run_paths, output_prefix):
                         prediction, _ = fbcca_realtime(
                             eeg, frequencies, sample_rate,
                             num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                            num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
                         )
                         prediction = int(prediction)
                         column = prediction if 0 <= prediction < target_count else -1
@@ -860,6 +895,7 @@ def compare_runs(run_paths, output_prefix):
                         prediction, _ = fbcca_realtime(
                             eeg, frequencies, sample_rate,
                             num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                            num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
                         )
                         prediction = int(prediction)
                         cumulative_predictions.append(
@@ -877,7 +913,7 @@ def compare_runs(run_paths, output_prefix):
                         else:
                             previous_prediction = prediction
                             consecutive_count = 1
-                        if consecutive_count == 3:
+                        if consecutive_count == config.PIANO_COMPARE_CONFIRMATIONS:
                             first_triple_prediction = prediction
                             break
                     if first_triple_prediction is None:
@@ -1058,7 +1094,8 @@ def compare_runs(run_paths, output_prefix):
     figure.supxlabel("目标频率（Hz）")
     figure.supylabel("首次三连确认准确率（%）")
     figure.suptitle(
-        "首次连续三次输出同一频率的准确率\n"
+        "首次连续 {} 次输出同一频率的准确率\n".format(
+            config.PIANO_COMPARE_CONFIRMATIONS) +
         "每个试次采用首次三连结果；若无三连则取 0–3s 累计窗预测；标注为正确数/总样本数",
         fontsize=14,
     )

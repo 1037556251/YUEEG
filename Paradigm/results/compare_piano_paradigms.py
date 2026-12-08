@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""按白键试次离线比较钢琴块的 block、ring 与 circles 三种刺激范式。
+"""历史结果目录中的钢琴刺激范式离线比较脚本（当前维护版本位于 comparisons/）。
+
+按白键试次比较 block、ring 与 circles 三种刺激范式。
 
 默认比较编号 1，可直接运行：
-    python tools/compare_piano_paradigms.py
+    python comparisons/compare_piano_paradigms.py
 
 比较其他编号时运行：
-    python Paradigm/tools/compare_piano_paradigms.py --index 2
+    python comparisons/compare_piano_paradigms.py --index 2
 """
 
 

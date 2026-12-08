@@ -1,0 +1,9 @@
+subject,file,all_6_correct,all_6_total,occipital_correct,occipital_total,parietal_correct,parietal_total,window_seconds
+sgbj,piano_circles_3.npz,60,70,65,70,35,70,3
+sgbj,piano_circles_4.npz,60,70,59,70,17,70,3
+sgbj,piano_circles_5.npz,68,70,35,70,16,70,3
+sgbj,piano_circles_6.npz,61,70,51,70,24,70,3
+sgbj,piano_circles_7.npz,65,70,35,70,21,70,3
+sgbj,piano_circles_8.npz,64,70,58,70,20,70,3
+wwx,piano_circles_1.npz,40,70,15,70,33,70,3
+sgbj,piano_circles_3_4_8_same_mapping,184,210,182,210,72,210,3

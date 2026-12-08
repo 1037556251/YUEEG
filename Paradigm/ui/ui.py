@@ -1,7 +1,6 @@
+"""PyQt 界面组件：构建 SSVEP 目标、串口选择和结果显示等控件。
 
-"""SSVEP 检测与钢琴模式 EEG 控制界面。
-
-只负责搭控件，闪烁与识别逻辑在 ssvep.SSVEPApp。
+只负责界面搭建；刺激与识别逻辑由 ssvep.SSVEPApp 管理。
 """
 
 import serial.tools.list_ports
@@ -155,6 +154,14 @@ def initUI(self, with_monitor=False):
         "border: none; border-radius: 10px; padding: 10px 14px; font-size: 14px; }}".format(ACCENT)
     )
 
+    self.buttonWearCheck = QPushButton("佩戴检查")
+    self.buttonWearCheck.setCursor(Qt.PointingHandCursor)
+    self.buttonWearCheck.setToolTip("打开 EEG 实时波形、频谱和各通道目标频率 SNR 窗口")
+    self.buttonWearCheck.setStyleSheet(
+        "QPushButton {{ background: {}; color: #0B0E11; font-weight: bold; "
+        "border: none; border-radius: 10px; padding: 10px 14px; font-size: 14px; }}".format(ACCENT)
+    )
+
     self.buttonMode = QPushButton("识别模式：FBCCA MAX")
     self.buttonMode.setCheckable(True)
     self.buttonMode.setCursor(Qt.PointingHandCursor)
@@ -196,6 +203,7 @@ def initUI(self, with_monitor=False):
     top.addWidget(self.comboTrainingSplit)
     top.addWidget(self.buttonTraining)
     top.addWidget(self.buttonImpedance)
+    top.addWidget(self.buttonWearCheck)
     top.addWidget(self.buttonAbove)
     root.addLayout(top)
 
@@ -317,6 +325,17 @@ def initUI(self, with_monitor=False):
     caption = QLabel("识别结果")
     caption.setStyleSheet("color: #93A1B3; font-size: 13px;")
 
+    self.labelTrial = QLabel("第 0 次")
+    self.labelTrial.setStyleSheet(
+        "color: #FFD166; font-size: 15px; font-weight: bold;"
+    )
+
+    caption_row = QHBoxLayout()
+    caption_row.setContentsMargins(0, 0, 0, 0)
+    caption_row.addWidget(caption)
+    caption_row.addStretch(1)
+    caption_row.addWidget(self.labelTrial)
+
     self.labelFreq = QLabel("—")
     self.labelFreq.setStyleSheet(
         "color: {}; font-size: 46px; font-weight: bold;".format(WIN_COLOR)
@@ -333,7 +352,7 @@ def initUI(self, with_monitor=False):
     self.labelHistory.setWordWrap(True)
     self.labelHistory.setStyleSheet("color: #7F8B9C; font-size: 12px;")
 
-    result_layout.addWidget(caption)
+    result_layout.addLayout(caption_row)
     result_layout.addWidget(self.labelFreq)
     result_layout.addWidget(self.labelScore)
     result_layout.addWidget(self.labelImpedance)

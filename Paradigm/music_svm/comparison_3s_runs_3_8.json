@@ -1,0 +1,97 @@
+{
+  "window_seconds": 3.0,
+  "latency_seconds": 0.14,
+  "selected_run_ids": [
+    3,
+    8
+  ],
+  "groups": [
+    "piano_block_3",
+    "piano_block_4",
+    "piano_block_5",
+    "piano_block_6",
+    "piano_block_7",
+    "piano_block_8",
+    "piano_circles_3",
+    "piano_circles_4",
+    "piano_circles_5",
+    "piano_circles_6",
+    "piano_circles_7",
+    "piano_circles_8",
+    "piano_ring_3"
+  ],
+  "trial_count": 910,
+  "classes": 7,
+  "frequency_hz": [
+    8.25,
+    9.167,
+    10.313,
+    11.0,
+    11.786,
+    13.75,
+    15.0
+  ],
+  "sample_rate": 500.0,
+  "validation": "leave-one-acquisition-file-out; same test trials for both methods",
+  "music_svm": {
+    "accuracy": 0.42637362637362636
+  },
+  "fbcca_current": {
+    "accuracy": 0.8219780219780219
+  },
+  "by_paradigm": {
+    "piano_block": {
+      "trials": 420,
+      "music_svm_accuracy": 0.3523809523809524,
+      "fbcca_accuracy": 0.8071428571428572
+    },
+    "piano_circles": {
+      "trials": 420,
+      "music_svm_accuracy": 0.5357142857142857,
+      "fbcca_accuracy": 0.9095238095238095
+    },
+    "piano_ring": {
+      "trials": 70,
+      "music_svm_accuracy": 0.21428571428571427,
+      "fbcca_accuracy": 0.38571428571428573
+    }
+  },
+  "by_frequency": {
+    "8.250 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.4230769230769231,
+      "fbcca_accuracy": 0.8461538461538461
+    },
+    "9.167 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.47692307692307695,
+      "fbcca_accuracy": 0.9153846153846154
+    },
+    "10.313 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.3923076923076923,
+      "fbcca_accuracy": 0.9307692307692308
+    },
+    "11.000 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.3923076923076923,
+      "fbcca_accuracy": 0.8769230769230769
+    },
+    "11.786 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.38461538461538464,
+      "fbcca_accuracy": 0.8846153846153846
+    },
+    "13.750 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.43846153846153846,
+      "fbcca_accuracy": 0.6846153846153846
+    },
+    "15.000 Hz": {
+      "trials": 130,
+      "music_svm_accuracy": 0.47692307692307695,
+      "fbcca_accuracy": 0.6153846153846154
+    }
+  },
+  "caveat": "Offline grouped CV only; not online validation. Run 3-8 selection includes available block/circles files and ring run 3."
+}

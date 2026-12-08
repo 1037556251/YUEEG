@@ -1,4 +1,7 @@
-""" python  tools/evaluate_fbcca_svm.py data_save/ssvep_training_data.npz data_save/ssvep_holdout_data.npz
+"""使用训练集调参并在独立留出集上评估 FBCCA 与 SVM 分类效果。
+
+输入：训练数据 NPZ 和独立留出数据 NPZ。
+示例：python tools/evaluate_fbcca_svm.py data_save/ssvep_training_data.npz data_save/ssvep_holdout_data.npz
 """
 import argparse
 import csv
