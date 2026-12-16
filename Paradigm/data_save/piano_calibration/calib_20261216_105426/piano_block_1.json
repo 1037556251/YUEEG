@@ -1,0 +1,110 @@
+{
+  "session_id": "calib_20261216_105426",
+  "fixed_hz": [
+    9.412,
+    8.649,
+    10.667,
+    8.0,
+    11.429,
+    7.273,
+    6.667
+  ],
+  "frequencies_hz": [
+    9.412,
+    8.649,
+    10.667,
+    8.0,
+    11.429,
+    7.273,
+    6.667
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 7,
+  "min_gap_hz": 0.6059999999999999,
+  "stim_latency_seconds": 0.5,
+  "rejected": [],
+  "trials": 35,
+  "accept_results": [
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.11955514006684376
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.34623168356667544
+    },
+    {
+      "slot": 2,
+      "hit": false,
+      "margin": 0.21407768964749202
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.2608534403218139
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.44327574279411264
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.5904445729812053
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.061082085107931006
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.09444374222675767
+    },
+    {
+      "slot": 3,
+      "hit": false,
+      "margin": 0.06861996830934125
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.5944522216316882
+    },
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.6256481124899962
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.361179133289668
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.6071435112767516
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.00040076890202955795
+    }
+  ],
+  "reason": "accepted",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261216_105426\\piano_block_1.npz"
+}

@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import config
-from src.FBCCA2 import fbcca_realtime
+from src.FBCCA2 import fbcca_realtime, jfpm_scores
 from ssvep_analysis import (
     PARADIGMS,
     create_output_directory,
@@ -177,7 +177,7 @@ def write_correct_detection_time_chart(
     image.save(output_path, format="PNG")
 
 
-def compare_fbcca_runs(run_paths, output_directory):
+def compare_fbcca_runs(run_paths, output_directory, decoder_override=None):
     """按配置的固定窗长统计单个或多个范式的 FBCCA 准确率和 ITR。"""
     paradigms = tuple(name for name in PARADIGMS if name in run_paths)
     if not paradigms:
@@ -195,6 +195,19 @@ def compare_fbcca_runs(run_paths, output_directory):
     if len(roots) < 2 or len(roots) != len(frequencies):
         raise ValueError("采集数据中的根音与目标频率映射无效")
 
+    online_texts = []
+    for paradigm, run in runs.items():
+        results = [event for event in run["events"]
+                   if event.get("event") == "trial_result"]
+        if results:
+            hits = sum(1 for event in results
+                       if event.get("predicted_index") == event.get("true_index"))
+            online_texts.append("{}：{:.3f}（{}/{}）".format(
+                paradigm, hits / len(results), hits, len(results)))
+        else:
+            online_texts.append("{}：无记录".format(paradigm))
+    online_description = "；".join(online_texts)
+
     for paradigm, run in runs.items():
         current = run["metadata"]
         if current.get("score_chords") != expected_sequence:
@@ -207,6 +220,79 @@ def compare_fbcca_runs(run_paths, output_directory):
             raise ValueError("所选范式的采样率不一致")
 
     sample_rate = float(reference["sample_rate"])
+
+    def recorded_mode(run):
+        """该批采集时用的解码方式：优先读 metadata，其次看文件名标签。"""
+        mode = str(run["metadata"].get("decoder_mode") or "").lower()
+        if mode in ("fbcca", "jfpm"):
+            return mode
+        stem = run["path"].stem.lower()
+        for tag in ("jfpm", "fbcca"):
+            if "_" + tag + "_" in stem:
+                return tag
+        return mode
+
+    def build_decoder(run):
+        """按该文件采集时的解码方式返回 (decode, 是否 JFPM, 谐波数)。
+
+        采集端打开 JFPM 时用的是"固定初相 + 相位敏感参考 + 视觉潜伏期补偿"，
+        离线若还用相位无关 FBCCA，数字会和在线对不上。
+        """
+        meta = run["metadata"]
+        phases = meta.get("target_phases_rad") or []
+        recorded = recorded_mode(run)
+        if recorded in ("jfpm", "fbcca"):
+            # 新数据直接记录采集时真正用的解码方式，避免相位开关与解码不一致。
+            jfpm_on = recorded == "jfpm" and len(phases) == len(frequencies)
+        else:
+            # 旧数据没有 decoder_mode 字段：三范式/单目标采集当时其实一直用
+            # 相位无关 FBCCA（相位只作用于渲染），所以这里按 FBCCA 分析。
+            jfpm_on = False
+        override = str(decoder_override or "auto").lower()
+        if override in ("fbcca", "jfpm"):
+            # 命令行强制指定解码方式：同一批数据可分别按 FBCCA / JFPM 跑一遍做对比
+            jfpm_on = (override == "jfpm" and
+                       len(phases) == len(frequencies))
+        if jfpm_on:
+            phases_array = np.asarray(phases, dtype=float)
+            jfpm_latency = float(meta.get("jfpm_latency_seconds", 0.0))
+            harms = config.PIANO_JFPM_NUM_HARMONICS
+
+            def decode(eeg):
+                index, _ = jfpm_scores(
+                    eeg, frequencies, sample_rate, phases_array,
+                    num_harms=harms,
+                    num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
+                    sub_bands_hz=config.FBCCA_SUB_BANDS_HZ,
+                    latency_seconds=jfpm_latency,
+                )
+                return int(index)
+
+            return decode, True, harms
+
+        def decode(eeg):
+            index, _ = fbcca_realtime(
+                eeg, frequencies, sample_rate,
+                num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
+                num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
+            )
+            return int(index)
+
+        return decode, False, config.PIANO_SSVEP_NUM_HARMONICS
+
+    decoders = {}
+    decoder_modes = {}
+    for paradigm, run in runs.items():
+        decoders[paradigm], is_jfpm, harms = build_decoder(run)
+        decoder_modes[paradigm] = (
+            "JFPM 相位敏感·{} 谐波".format(harms) if is_jfpm
+            else "相位无关·{} 谐波{}".format(
+                harms,
+                "（旧数据：相位只用于渲染，解码未用）"
+                if (not recorded_mode(run)) and
+                run["metadata"].get("jfpm_phases_enabled") else "",
+            )
+        )
     latency_by_paradigm = {
         name: float(run["metadata"].get(
             "visual_latency_seconds", config.PIANO_COMPARE_LATENCY_SECONDS
@@ -255,12 +341,7 @@ def compare_fbcca_runs(run_paths, output_directory):
                             paradigm, epoch.get("trial_id")
                         )
                     )
-                predicted_index, _ = fbcca_realtime(
-                    eeg, frequencies, sample_rate,
-                    num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-                    num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
-                )
-                predicted_index = int(predicted_index)
+                predicted_index = decoders[paradigm](eeg)
                 if not 0 <= predicted_index < len(frequencies):
                     raise ValueError("FBCCA 返回了超出目标范围的分类索引")
                 correct = predicted_index == true_index
@@ -327,12 +408,7 @@ def compare_fbcca_runs(run_paths, output_directory):
                 if eeg.shape[1] != window_samples:
                     predictions.append(None)
                     continue
-                prediction, _ = fbcca_realtime(
-                    eeg, frequencies, sample_rate,
-                    num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-                    num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
-                )
-                prediction = int(prediction)
+                prediction = decoders[paradigm](eeg)
                 predictions.append(
                     prediction if 0 <= prediction < len(frequencies) else None
                 )
@@ -455,10 +531,12 @@ def compare_fbcca_runs(run_paths, output_directory):
         "- 目标：{}（{} Hz）".format(
             "、".join(roots), ", ".join("{:g}".format(value) for value in frequencies)
         ),
-        "- 采样率：{:g} Hz；各文件按元数据视觉延迟分析；滤波数据来源：{}；FBCCA 谐波数：{}；子带数：{}".format(
+        "- 在线判决：{}".format(online_description),
+        "- 采样率：{:g} Hz；各文件按元数据视觉延迟分析；滤波数据来源：{}；解码方式：{}；子带数：{}".format(
             sample_rate,
             filter_descriptions,
-            config.PIANO_SSVEP_NUM_HARMONICS,
+            "；".join("{}：{}".format(name, decoder_modes[name])
+                     for name in paradigms),
             len(config.FBCCA_SUB_BANDS_HZ),
         ),
         "- FBCCA 子带范围：{}。".format(subband_description),
@@ -518,11 +596,7 @@ def compare_fbcca_runs(run_paths, output_directory):
                     segment = source[:, offset:offset + window_samples]
                     if segment.shape[1] != window_samples:
                         continue
-                    prediction, _ = fbcca_realtime(
-                        segment, frequencies, sample_rate,
-                        num_harms=config.PIANO_SSVEP_NUM_HARMONICS,
-                        num_fbs=config.PIANO_SSVEP_NUM_FILTERBANKS,
-                    )
+                    prediction = decoders[paradigm](segment)
                     sample_count += 1
                     correct_count += int(int(prediction) == int(epoch["true_index"]))
                 accuracy = correct_count / sample_count if sample_count else 0.0
@@ -539,9 +613,10 @@ def compare_fbcca_runs(run_paths, output_directory):
         "- 目标：{}（{} Hz）".format(
             "、".join(roots), ", ".join("{:g}".format(value) for value in frequencies)
         ),
-        "- 各文件按元数据视觉延迟分析；滤波数据来源：{}；FBCCA 谐波数：{}；子带数：{}".format(
+        "- 各文件按元数据视觉延迟分析；滤波数据来源：{}；解码方式：{}；子带数：{}".format(
             filter_descriptions,
-            config.PIANO_SSVEP_NUM_HARMONICS,
+            "；".join("{}：{}".format(name, decoder_modes[name])
+                     for name in paradigms),
             len(config.FBCCA_SUB_BANDS_HZ),
         ),
         "- 子带范围：{}。".format(subband_description),
@@ -573,8 +648,10 @@ def compare_fbcca_runs(run_paths, output_directory):
     report_lines.extend(["", "## 三连窗口准确率", ""])
     report_lines.extend([
         "每个试次按对应 NPZ 元数据中的视觉延迟起点，依次使用配置的累计观察时长计算 FBCCA 预测。对截至当前时长的预测序列，首次连续 {} 段预测相同即取该类别；若当前时长仍未形成，则取当前累计段的预测。预测序列不再额外加入早于配置首窗的预热窗口；连续确认次数取自 config.PIANO_COMPARE_CONFIRMATIONS。".format(config.PIANO_COMPARE_CONFIRMATIONS),
-        "子带范围：{}；谐波数：{}。".format(
-            subband_description, config.PIANO_SSVEP_NUM_HARMONICS
+        "子带范围：{}；解码方式：{}。".format(
+            subband_description,
+            "；".join("{}：{}".format(name, decoder_modes[name])
+                     for name in paradigms),
         ),
         "累计观察时长：{}；时间从跳过视觉延迟后计。".format(
             horizon_description
@@ -661,6 +738,9 @@ def main(argv=None):
     parser.add_argument("--ring", help="手动指定 ring 范式 NPZ")
     parser.add_argument("--circles", help="手动指定 circles 范式 NPZ")
     parser.add_argument("--output", help="results 下的输出目录名称")
+    parser.add_argument(
+        "--decoder", choices=("auto", "fbcca", "jfpm"), default="auto",
+        help="解码方式：auto 按各文件记录的 decoder_mode；fbcca/jfpm 强制指定（同一批数据跑两遍即可对比两种解码）")
     args = parser.parse_args(argv)
 
     if args.index is not None and args.index < 1:
@@ -673,13 +753,14 @@ def main(argv=None):
     interactive = not (args.index is not None or args.session or provided)
     if interactive:
         groups = {}
-        pattern = re.compile(r"^piano_(block|ring|circles)_([0-9]+)\.npz$")
+        pattern = re.compile(
+            r"^piano_(block|ring|circles)(?:_(fbcca|jfpm))?_([0-9]+)\.npz$")
         if data_directory.is_dir():
             for path in data_directory.rglob("*.npz"):
                 match = pattern.match(path.name)
                 if not match:
                     continue
-                paradigm, dataset_id = match.groups()
+                paradigm, _mode, dataset_id = match.groups()
                 groups.setdefault((path.parent, int(dataset_id)), {})[
                     paradigm
                 ] = path
@@ -749,7 +830,8 @@ def main(argv=None):
     for paradigm in PARADIGMS:
         if paradigm in run_paths:
             print("  {}: {}".format(paradigm, run_paths[paradigm]))
-    for path in compare_fbcca_runs(run_paths, output_directory):
+    for path in compare_fbcca_runs(run_paths, output_directory,
+                                   decoder_override=args.decoder):
         print("已生成：{}".format(path))
     return 0
 

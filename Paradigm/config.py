@@ -16,8 +16,8 @@ SSVEP_ADAPTIVE_MIN_WINDOW_SECONDS = 1.0  # 在线分类最短数据窗秒；调�
 SSVEP_ADAPTIVE_UPDATE_INTERVAL_SECONDS = 0.25  # 分类更新间隔秒；调小更新更频繁、计算量更大。
 
 # ==================== 钢琴实验与音频 ====================
-PIANO_SSVEP_TARGET_FREQUENCIES_HZ = (8.42, 9.41, 10.67, 12.31, 7.111, 13.33, 8.0)  # C4–B4 七个白键依次对应的唯一刺激频率 Hz。
-PIANO_TARGET_DISPLAY_ORDER = (0, 3, 1, 5, 4, 2, 6)  # 白键屏幕位置→频率索引；高低频交错，相邻差最小 2.67 Hz，远离 1~2 Hz 拍频。
+PIANO_SSVEP_TARGET_FREQUENCIES_HZ = (8.0, 8.6486, 9.4118, 10.6667, 11.4286, 12.3077, 13.3333) #  C4–B4 七个白键依次对应的唯一刺激频率 Hz；按 320 Hz 帧格取 f=320/n（n=40,37,34,30,28,26,24），周期为整数帧、6 个目标占空比正好 50%，最小间距 0.649 Hz；2f 落在 16.0–26.7 Hz，均在 4–28 Hz 子带内，且 2f/3f 不撞本表任何基频。
+PIANO_TARGET_DISPLAY_ORDER = (0, 4, 1, 5, 2, 6, 3)  # 白键屏幕位置→频率索引；高低频交替成 8.00/11.43/8.65/12.31/9.41/13.33/10.67，相邻两键差最小 2.67 Hz，远离 1~2 Hz 拍频。
 PIANO_DISPLAY_REFRESH_RATE_HZ = SSVEP_DISPLAY_REFRESH_RATE_HZ  # 刺激循环帧率上限；需与显示器刷新率匹配以获得稳定帧时序。
 PIANO_MELODY_ENABLED = True  # True 默认播放旋律，False 默认静音；界面开关可单独控制。
 PIANO_ACCOMPANIMENT_GAIN = 1  # 分解和弦采样增益；调低伴奏更轻，调高伴奏更突出。
@@ -40,22 +40,27 @@ PIANO_COMPARE_SINGLE_END_SECONDS = 3.0  # 离线单窗准确率曲线的末端�
 PIANO_COMPARE_SINGLE_WINDOW_SECONDS = 1  # 在线随机采集首个累计窗口长度；之后按更新间隔递增。
 PIANO_COMPARE_CONFIRMATIONS = 5  # 三范式采集的连续相同判决次数，达到后才锁定本次试次结果。
 PIANO_COMPARE_DATA_DIRECTORY = "data_save/piano_compare"  # 对比采集 NPZ 数据保存目录。
-PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY = 10  # 三范式采集时每个白键的固定重复次数。
+PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY = 3  # 三范式采集时每个白键的固定重复次数。
 PIANO_SINGLE_TARGET_FREQUENCIES_HZ = PIANO_SSVEP_TARGET_FREQUENCIES_HZ # 随机单目标采集使用的七个目标频率 Hz。
 PIANO_SINGLE_TARGET_REPETITIONS = 10  # 随机单目标采集中每个目标的重复次数。
 PIANO_SINGLE_TARGET_LATENCY_SECONDS = 0.5  # 随机采集在线窗口跳过视觉起始延迟秒数。
 
 # ==================== FBCCA 参数 ====================
-FBCCA_SUB_BANDS_HZ = ((4.0, 28.0), (8.0, 28.0), (12.0, 28.0), (16.0, 28.0))  # 钢琴七目标 FBCCA 子带低/高截止频率；增减元组即可改变子带数量。
+FBCCA_SUB_BANDS_HZ = ((5.0, 30.0), (8.0, 30.0), (12.0, 30.0), (14.0, 30.0)) # 钢琴七目标 FBCCA 子带低/高截止频率；增减元组即可改变子带数量。
 FBCCA_NUM_HARMONICS = 2  # 通用四目标 FBCCA 谐波数。
 FBCCA_NUM_FILTERBANKS = 4  # 通用四目标 FBCCA 使用前四个已配置子带。
 PIANO_SSVEP_NUM_HARMONICS = 2  # 钢琴七目标 FBCCA/JFPM 使用的谐波数。
 PIANO_SSVEP_NUM_FILTERBANKS = len(FBCCA_SUB_BANDS_HZ)  # 钢琴七目标使用 FBCCA 子带的全部。
+PIANO_SSVEP_TARGET_PHASES_RAD = (0.0000, 2.6928, 5.3856, 1.7952, 4.4880, 0.8976, 3.5904)  # JFPM 初相（弧度，对应 C4–B4）；按 2πk/7 取步长 3 的排列，使相邻频率相位差最大。仅 PIANO_USE_JFPM_PHASES 打开时生效。
+PIANO_USE_JFPM_PHASES = False  # 启动时的默认值；运行期由钢琴控制台的「识别算法」下拉统一接管（选 JFPM 才按初相闪）。
+PIANO_JFPM_LATENCY_SECONDS = 0.20  # 刺激到枕区响应的延迟；相位参考按 2πfτ 前移，τ 要用实测数据扫一遍再定。
+PIANO_JFPM_NUM_HARMONICS = 3  # 相位敏感解码的谐波数；50% 占空比方波只有奇次谐波（1、3、5…），用 2 是白占一个。
+PIANO_USE_JFPM_DECODER = False  # 启动时的默认值；运行期跟着下拉走。选 JFPM 时渲染初相与相位敏感解码同时打开，选 FBCCA 时两者都关。
 
 # ==================== 刺激范式外观 ====================
 STIMULUS_PARADIGM = "block"  # 默认使用方块闪烁；可通过 --paradigm 切换为牛顿环或圆形刺激。
-PIANO_BLOCK_STIMULUS_SIZE_SCALE = 0.80  # 钢琴界面方块刺激当前宽高缩放比例；0.70 表示各缩小 30%。
-PIANO_CIRCLES_STIMULUS_SIZE_SCALE = 0.9  # 钢琴界面圆形加八点整体缩放比例；0.80 表示缩小 20%。
+PIANO_BLOCK_STIMULUS_SIZE_SCALE = 0.8  # 钢琴界面方块刺激当前宽高缩放比例；0.70 表示各缩小 30%。
+PIANO_CIRCLES_STIMULUS_SIZE_SCALE = 1.30  # 圆形加八点整体缩放比；1920x1080 下外接直径 158px、发光面积约为 1.0 档的 1.73 倍，再大会被黑键盖住（键中心到黑键边缘仅 79.5px）。
 NEWTON_RING_RM = 5.3  # 牛顿环有效径向范围；边界外使用中灰。
 NEWTON_RING_GRID_STEP = 0.01  # 牛顿环参考网格步长；图像按显示区域尺寸采样。
 NEWTON_RING_C = 6.0  # 空间相位系数；灰度对比度由下方独立参数控制。
@@ -96,7 +101,7 @@ FIXED_Y_LIMIT_UV = 30  # 固定纵轴半幅 µV；调大显示范围更宽、波
 
 # ==================== 滤波与信号分析 ====================
 FILTER_LOW_HZ = 4.0  # 正常采集带通下限 Hz；调高会去除更多低频成分。
-FILTER_HIGH_HZ = 35.0  # 正常采集带通上限 Hz。
+FILTER_HIGH_HZ = 40  # 正常采集带通上限 Hz。
 BROADBAND_LOW_HZ = FILTER_LOW_HZ  # 自检/阻抗显示带通下限 Hz；调高会抑制更慢的漂移。
 BROADBAND_HIGH_HZ = FILTER_HIGH_HZ  # 自检/阻抗显示带通上限 Hz；调低会过滤更多高频噪声。
 SSVEP_DATA_LENGTH = 20000  # 环形缓存容量样本；增大可保留更长历史但占用更多内存。
@@ -105,6 +110,7 @@ SSVEP_NOTCH_FREQ_HZ = 50.0  # 陷波中心频率 Hz；按当地电网频率设�
 SSVEP_NOTCH_QUALITY_FACTOR = 10  # 陷波 Q 值；调大陷波更窄，调小抑制频带更宽。
 PIANO_COMPARE_BANDPASS_LOW_HZ =FILTER_LOW_HZ  # 钢琴对比采集与离线分析带通下限 Hz。
 PIANO_COMPARE_BANDPASS_HIGH_HZ = FILTER_HIGH_HZ  # 钢琴对比采集与离线分析带通上限 Hz。
+# ==================== 采集信号质量检查 ====================
 EEG_NOISE_PLOT_START_SECONDS = 1  # 噪声检查图分析段起点，相对刺激开始时间。
 EEG_NOISE_PLOT_END_SECONDS = 3  # 噪声检查图分析段终点，相对刺激开始时间。
 ALPHA_LOW_HZ = 8.0  # α 分析频带下限 Hz；调高会排除较低频的 α 成分。

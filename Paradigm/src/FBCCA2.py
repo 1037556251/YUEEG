@@ -286,9 +286,12 @@ def fbcca_realtime_features(data, list_freqs, org_fs, num_harms=None, num_fbs=No
     return result, fused_scores, subband_scores
 
 
-def jfpm_realtime(data, list_freqs, org_fs, phases_rad,
-                  num_harms=None, num_fbs=None, sub_bands_hz=None):
-    """实验性相位敏感 CCA：每个目标用固定相位的单路谐波参考。"""
+def jfpm_scores(data, list_freqs, org_fs, phases_rad,
+                num_harms=None, num_fbs=None, sub_bands_hz=None,
+                latency_seconds=0.0):
+    """相位敏感 CCA：每个目标用固定初相的谐波参考；
+    latency_seconds 用于把参考相位按 2πfτ 前移，补偿刺激到响应的视觉延迟。
+    """
     data = np.asarray(data, dtype=np.float64)
     frequencies = np.asarray(list_freqs, dtype=np.float64)
     phases = np.asarray(phases_rad, dtype=np.float64)
@@ -320,9 +323,11 @@ def jfpm_realtime(data, list_freqs, org_fs, phases_rad,
 
     time_axis = np.arange(data.shape[1], dtype=np.float64) / target_fs
     references = np.empty((frequencies.size, 1, data.shape[1]), dtype=np.float64)
+    latency = float(latency_seconds or 0.0)
     for index, (frequency, phase) in enumerate(zip(frequencies, phases)):
+        effective = phase + 2.0 * np.pi * frequency * latency
         references[index, 0] = sum(
-            np.sin(2 * np.pi * harmonic * frequency * time_axis + harmonic * phase)
+            np.sin(2 * np.pi * harmonic * frequency * time_axis + harmonic * effective)
             / harmonic
             for harmonic in range(1, num_harms + 1)
         )
@@ -333,25 +338,29 @@ def jfpm_realtime(data, list_freqs, org_fs, phases_rad,
     ])
     scores = np.zeros(frequencies.size, dtype=np.float64)
     for band_index, band_data in enumerate(filtered):
-        centered = band_data - np.mean(band_data, axis=1, keepdims=True)
-        centered_reference = references[:, 0, :]
-        centered_reference = centered_reference - np.mean(
-            centered_reference, axis=1, keepdims=True
-        )
-        numerator = centered @ centered_reference.T
-        denominator = (
-            np.linalg.norm(centered, axis=1)[:, None] *
-            np.linalg.norm(centered_reference, axis=1)[None, :]
-        )
-        correlations = np.divide(
-            numerator, denominator, out=np.zeros_like(numerator),
-            where=denominator > 0,
-        )
-        scores += weights[band_index] * np.max(correlations, axis=0)
+        # 规范相关：用空间滤波器把多通道合成一路再和参考相关。
+        # 旧实现取"单通道相关最大"，丢掉了空间滤波，判别力明显偏低。
+        _, correlations = my_cca(band_data, references)
+        band_scores = np.asarray(correlations, dtype=np.float64).ravel()
+        band_scores = band_scores[:frequencies.size]
+        if band_scores.size != frequencies.size:
+            raise ValueError("JFPM 相关得分维度与目标数不一致")
+        scores += weights[band_index] * band_scores
     if not np.isfinite(scores).all():
         raise ValueError("JFPM 相位相关计算失败")
     result = int(np.argmax(scores))
-    return result, float(scores[result])
+    return result, scores
+
+
+def jfpm_realtime(data, list_freqs, org_fs, phases_rad,
+                  num_harms=None, num_fbs=None, sub_bands_hz=None,
+                  latency_seconds=0.0):
+    """相位敏感 CCA 的实时入口，只返回命中索引与得分。"""
+    index, scores = jfpm_scores(
+        data, list_freqs, org_fs, phases_rad, num_harms=num_harms,
+        num_fbs=num_fbs, sub_bands_hz=sub_bands_hz,
+        latency_seconds=latency_seconds)
+    return index, float(scores[index])
 
 
 def my_cca(input_x, input_y):

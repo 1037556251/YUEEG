@@ -1,0 +1,26 @@
+{
+  "session_id": null,
+  "fixed_hz": [
+    9.231,
+    10.909,
+    8.0,
+    11.429,
+    7.5,
+    13.333,
+    null
+  ],
+  "rejected": [
+    {
+      "slot": 1,
+      "frequency_hz": 10.435
+    },
+    {
+      "slot": 5,
+      "frequency_hz": 12.0
+    }
+  ],
+  "trials": 0,
+  "accept_results": [],
+  "reason": "pool_exhausted",
+  "npz": null
+}

@@ -1,0 +1,201 @@
+2026-12-10 20:01:33,870 INFO �̼�Ƶ�ʣ�[7.5, 8.2759, 9.2308]������ʱ�� 4.0s��Fs=500
+2026-12-10 20:01:34,254 ERROR ���� COM7 �򿪻�ͨ��ʧ�ܣ�could not open port 'COM7': PermissionError(13, '�ܾ����ʡ�', None, 5)
+2026-12-10 20:01:34,756 ERROR ���ڴ��󣺴��� COM7 ͨ��ʧ�ܣ�could not open port 'COM7': PermissionError(13, '�ܾ����ʡ�', None, 5)
+2026-12-10 20:01:49,021 INFO У׼��λƵ�ʣ�7 ������[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-10 20:01:49,021 INFO У׼��λƵ�ʣ�7 ������[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-10 20:01:49,063 ERROR ���� COM7 �򿪻�ͨ��ʧ�ܣ�could not open port 'COM7': PermissionError(13, '�ܾ����ʡ�', None, 5)
+2026-12-10 20:01:49,098 ERROR ���ڴ��󣺴��� COM7 ͨ��ʧ�ܣ�could not open port 'COM7': PermissionError(13, '�ܾ����ʡ�', None, 5)
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+�ѵ������ף�С����2��24 С�ڣ�24 �����ң�40 BPM��
+
+=== 2026-12-10 20:04:30 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-10 20:04:31,600 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-10 20:04:32,263 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-10 20:04:32,264 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-10 20:04:39,916 INFO 校准槽位频率（7 键）：[9.231, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-10 20:04:39,916 INFO 校准：槽位 1（第 1 键）：试 9.231 Hz，2 次，裕度门槛 0.08
+2026-12-10 20:04:39,917 INFO 校准槽位频率（7 键）：[9.231, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-10 20:04:39,917 INFO 校准：刺激中：槽位 1，候选 9.231 Hz，请注视
+
+=== 2026-12-10 20:15:30 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-10 20:15:30,922 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-10 20:15:31,559 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-10 20:15:31,560 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-10 20:15:37,796 INFO 切换模式：calibrate → acquire
+nvs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-10 20:15:38,512 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-10 20:15:39,232 INFO 钢琴目标：['C', 'D', 'E', 'F', 'G', 'A', 'B'] -> [7.5, 8.2759, 9.2308, 10.0, 10.9091, 12.0, 13.3333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-10 20:15:40,624 INFO 刺激范式：circles；刷新率配置：240.000 Hz
+2026-12-10 20:15:42,847 INFO 切换模式：acquire → calibrate
+nvs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'circles']
+2026-12-10 20:15:43,540 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-10 20:15:44,191 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-10 20:15:44,191 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+
+=== 2026-12-10 20:27:13 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-10 20:27:14,510 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-10 20:27:15,247 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-10 20:27:15,247 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+
+=== 2026-12-11 11:46:04 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-11 11:46:05,092 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:46:05,776 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:46:05,777 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+
+=== 2026-12-11 11:46:57 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-11 11:46:58,367 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:46:59,083 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:46:59,084 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 11:47:57,873 INFO 切换模式：calibrate → acquire
+nvs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-11 11:47:58,584 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:47:59,297 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:47:59,297 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+
+=== 2026-12-11 11:48:11 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-11 11:48:12,169 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:48:12,797 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:48:12,797 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 11:48:15,577 INFO 切换模式：calibrate → acquire
+nvs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-11 11:48:16,268 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:48:16,902 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:48:16,902 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 11:48:18,561 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+2026-12-11 11:48:18,862 INFO 钢琴目标：['C', 'D', 'E', 'F', 'G', 'A', 'B'] -> [7.5, 8.2759, 9.2308, 10.0, 10.9091, 12.0, 13.3333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+
+=== 2026-12-11 11:48:40 : acquire -> calibrate ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano-calibrate', '--paradigm', 'block']
+2026-12-11 11:48:41,141 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:48:41,778 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:48:41,779 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 11:48:44,540 INFO 切换模式：calibrate → acquire
+nvs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-11 11:48:45,218 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 11:48:45,848 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 11:48:45,848 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+
+=== 2026-12-11 11:59:02 : calibrate -> acquire ===
+exe: E:\bci\YuEEG\Paradigm\.venv\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'circles']
+
+=== 2026-12-11 11:59:39 : calibrate -> acquire ===
+exe: E:\bci\YuEEG\Paradigm\.venv\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'circles']
+
+=== 2026-12-11 13:25:44 : calibrate -> acquire ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-11 13:25:45,213 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 13:25:45,907 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 13:25:45,907 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 13:25:50,734 ERROR 未捕获异常：
+Traceback (most recent call last):
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 1003, in _poll_serial_warmup
+    self._begin_blink_timer()
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 3106, in _begin_blink_timer
+    controller.start()
+  File "E:\bci\YuEEG\Paradigm\piano_calibrate.py", line 212, in start
+    "num_harms": self.num_harms,
+AttributeError: 'PianoCalibrationController' object has no attribute 'num_harms'
+
+2026-12-11 13:25:52,118 ERROR 未捕获异常：
+Traceback (most recent call last):
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 1003, in _poll_serial_warmup
+    self._begin_blink_timer()
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 3106, in _begin_blink_timer
+    controller.start()
+  File "E:\bci\YuEEG\Paradigm\piano_calibrate.py", line 212, in start
+    "num_harms": self.num_harms,
+AttributeError: 'PianoCalibrationController' object has no attribute 'num_harms'
+
+2026-12-11 13:25:52,570 ERROR 未捕获异常：
+Traceback (most recent call last):
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 1003, in _poll_serial_warmup
+    self._begin_blink_timer()
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 3106, in _begin_blink_timer
+    controller.start()
+  File "E:\bci\YuEEG\Paradigm\piano_calibrate.py", line 212, in start
+    "num_harms": self.num_harms,
+AttributeError: 'PianoCalibrationController' object has no attribute 'num_harms'
+
+2026-12-11 13:26:03,490 INFO 切换模式：calibrate → acquire
+nvs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-11 13:26:04,192 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 13:26:04,870 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 13:26:04,870 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 13:26:08,450 INFO 校准流程：已启动采集子进程（套用校准=False，日志 acquisition.log）
+
+=== 2026-12-11 13:28:42 : calibrate -> acquire ===
+exe: D:\conda\envs\YuEEG\pythonw.exe
+args: ['E:\\bci\\YuEEG\\Paradigm\\ssvep.py', '--port', 'COM7', '--piano', '--paradigm', 'block']
+2026-12-11 13:28:43,480 INFO 刺激频率：[7.5, 8.2759, 9.2308]，单轮时长 4.0s，Fs=500
+pygame 2.6.1 (SDL 2.28.4, Python 3.8.20)
+Hello from the pygame community. https://www.pygame.org/contribute.html
+2026-12-11 13:28:44,157 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+已导入曲谱：小星星2（24 小节，24 个和弦，40 BPM）
+2026-12-11 13:28:44,157 INFO 校准槽位频率（7 键）：[7.5, 8.276, 9.231, 10.435, 10.909, 12.0, 13.333]
+2026-12-11 13:28:45,640 INFO 校准流程：已启动采集子进程（套用校准=False，日志 acquisition.log）

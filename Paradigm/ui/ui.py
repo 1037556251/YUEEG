@@ -128,6 +128,18 @@ def initUI(self, with_monitor=False):
     )
     self.comboParadigm.setToolTip("选择视觉刺激范式；识别目标与频率映射保持不变")
 
+    self.comboMode = QComboBox()
+    self.comboMode.addItem("七键采集", "acquire")
+    self.comboMode.addItem("频率校准", "calibrate")
+    self.comboMode.addItem("单目标随机", "single")
+    self.comboMode.addItem("Beta 连续", "beta")
+    self.comboMode.setCurrentIndex(
+        max(0, self.comboMode.findData(getattr(self, "_mode_name", "acquire")))
+    )
+    self.comboMode.setToolTip("切换模式会重启程序（串口会自动重连）")
+    if not is_piano:
+        self.comboMode.hide()
+
     self.comboDecoder = QComboBox()
     self.comboDecoder.addItem("FBCCA", "fbcca")
     self.comboDecoder.addItem("JFPM（实验）", "jfpm")
@@ -196,6 +208,7 @@ def initUI(self, with_monitor=False):
     top.addWidget(self.comboPort)
     top.addWidget(self.btnRefresh)
     top.addWidget(self.comboParadigm)
+    top.addWidget(self.comboMode)
     top.addWidget(self.comboDecoder)
     top.addWidget(self.labelStatus, 1)
     top.addWidget(self.buttonMode)

@@ -616,8 +616,8 @@ def infer_batch_id(run_paths, fallback=None):
     filename_indices = []
     for path in run_paths.values():
         match = re.fullmatch(
-            r"piano_(?:block|ring|circles)_(\d+)", Path(path).stem,
-            flags=re.IGNORECASE,
+            r"piano_(?:block|ring|circles)(?:_(?:fbcca|jfpm))?_(\d+)",
+            Path(path).stem, flags=re.IGNORECASE,
         )
         if match:
             filename_indices.append(match.group(1))

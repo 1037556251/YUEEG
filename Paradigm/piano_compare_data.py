@@ -62,24 +62,35 @@ class PianoCompareRecorder:
             safe_session = "session"
         subject_directory = self.output_directory / safe_session
         subject_directory.mkdir(parents=True, exist_ok=True)
+        # 文件名带解码标签（fbcca / jfpm），对比程序据此自动识别该批用哪种解码。
+        mode_tag = str(self.metadata.get("decoder_mode") or "").lower()
+        if mode_tag not in ("fbcca", "jfpm"):
+            mode_tag = ""
+        tag_pattern = (
+            r"(?:_{})?".format(mode_tag) if mode_tag else r"(?:_(?:fbcca|jfpm))?"
+        )
         index_pattern = re.compile(
-            r"^piano_{}_([1-9][0-9]*)\.npz$".format(
-                re.escape(self.paradigm)
+            r"^piano_{}{}_([1-9][0-9]*)\.npz$".format(
+                re.escape(self.paradigm), tag_pattern
             )
         )
         existing_indices = [
             int(match.group(1))
             for path in subject_directory.glob(
-                "piano_{}_*.npz".format(self.paradigm)
+                "piano_{}*.npz".format(self.paradigm)
             )
             for match in [index_pattern.match(path.name)]
             if match is not None
         ]
         dataset_index = max(existing_indices, default=0) + 1
 
-        self.saved_path = subject_directory / "piano_{}_{}.npz".format(
-            self.paradigm, dataset_index
-        )
+        if mode_tag:
+            filename = "piano_{}_{}_{}.npz".format(
+                self.paradigm, mode_tag, dataset_index
+            )
+        else:
+            filename = "piano_{}_{}.npz".format(self.paradigm, dataset_index)
+        self.saved_path = subject_directory / filename
 
         if self.sample_chunks:
             eeg = np.concatenate(self.sample_chunks, axis=1)

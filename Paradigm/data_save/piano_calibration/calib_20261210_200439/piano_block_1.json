@@ -1,0 +1,17 @@
+{
+  "session_id": "calib_20261210_200439",
+  "fixed_hz": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "rejected": [],
+  "trials": 0,
+  "accept_results": [],
+  "reason": "window_closed",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261210_200439\\piano_block_1.npz"
+}

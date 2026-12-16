@@ -1,0 +1,114 @@
+{
+  "session_id": "calib_20261211_134605",
+  "fixed_hz": [
+    null,
+    8.889,
+    10.667,
+    7.805,
+    11.429,
+    11.852,
+    12.8
+  ],
+  "frequencies_hz": [
+    null,
+    8.889,
+    10.667,
+    7.805,
+    11.429,
+    11.852,
+    12.8
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 6,
+  "stim_latency_seconds": 0.5,
+  "rejected": [
+    {
+      "slot": 3,
+      "frequency_hz": 8.0
+    }
+  ],
+  "trials": 33,
+  "accept_results": [
+    {
+      "slot": 5,
+      "hit": false,
+      "margin": 0.03317538043802215
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.4141023736696803
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.363931675606379
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.3043200813445456
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.5886182400278193
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.08256227034994612
+    },
+    {
+      "slot": 0,
+      "hit": false,
+      "margin": 0.10098579010011788
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.04648188143747828
+    },
+    {
+      "slot": 3,
+      "hit": false,
+      "margin": 0.09518393125264701
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.07542442166784191
+    },
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.26393084452012483
+    },
+    {
+      "slot": 3,
+      "hit": false,
+      "margin": 0.02968109481844372
+    },
+    {
+      "slot": 0,
+      "hit": false,
+      "margin": 0.0396134187670617
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.2899550354257975
+    }
+  ],
+  "reason": "window_closed",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261211_134605\\piano_block_1.npz"
+}

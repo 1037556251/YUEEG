@@ -1,0 +1,110 @@
+{
+  "session_id": "calib_20261214_135655",
+  "fixed_hz": [
+    9.412,
+    8.649,
+    10.667,
+    8.0,
+    11.429,
+    7.273,
+    6.667
+  ],
+  "frequencies_hz": [
+    9.412,
+    8.649,
+    10.667,
+    8.0,
+    11.429,
+    7.273,
+    6.667
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 7,
+  "min_gap_hz": 0.6059999999999999,
+  "stim_latency_seconds": 0.5,
+  "rejected": [],
+  "trials": 35,
+  "accept_results": [
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.3775414615066705
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.21087216891715843
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.6274068087319147
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.36885525373291955
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.39831217779055816
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.5219963342540319
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.3901587553608771
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.4199094346472422
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.4673474249555597
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.6707758432746249
+    },
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.2769795875364756
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.6398895119186294
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.17520041681851106
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.20605895701189636
+    }
+  ],
+  "reason": "accepted",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261214_135655\\piano_block_1.npz"
+}

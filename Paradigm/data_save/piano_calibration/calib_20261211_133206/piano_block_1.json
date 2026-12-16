@@ -1,0 +1,55 @@
+{
+  "session_id": "calib_20261211_133206",
+  "fixed_hz": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "frequencies_hz": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 0,
+  "stim_latency_seconds": 0.5,
+  "rejected": [
+    {
+      "slot": 0,
+      "frequency_hz": 9.231
+    },
+    {
+      "slot": 0,
+      "frequency_hz": 8.889
+    },
+    {
+      "slot": 0,
+      "frequency_hz": 10.435
+    },
+    {
+      "slot": 0,
+      "frequency_hz": 10.909
+    }
+  ],
+  "trials": 12,
+  "accept_results": [],
+  "reason": "window_closed",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261211_133206\\piano_block_1.npz"
+}

@@ -1,0 +1,131 @@
+{
+  "session_id": "calib_20261216_103610",
+  "fixed_hz": [
+    9.412,
+    6.038,
+    10.667,
+    8.0,
+    7.273,
+    null,
+    6.667
+  ],
+  "frequencies_hz": [
+    9.412,
+    6.038,
+    10.667,
+    8.0,
+    7.273,
+    null,
+    6.667
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 6,
+  "min_gap_hz": 0.6059999999999999,
+  "stim_latency_seconds": 0.5,
+  "rejected": [
+    {
+      "slot": 4,
+      "frequency_hz": 11.429
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 12.8
+    },
+    {
+      "slot": 5,
+      "frequency_hz": 11.852
+    },
+    {
+      "slot": 5,
+      "frequency_hz": 13.333
+    },
+    {
+      "slot": 5,
+      "frequency_hz": 13.913
+    }
+  ],
+  "trials": 67,
+  "accept_results": [
+    {
+      "slot": 5,
+      "hit": false,
+      "margin": 0.1445992110061619
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.04058409046173567
+    },
+    {
+      "slot": 2,
+      "hit": false,
+      "margin": 0.06379636094006702
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.04875322968247142
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.016559150072339213
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.14582298857586057
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.23412834996152254
+    },
+    {
+      "slot": 4,
+      "hit": false,
+      "margin": 0.005236894261529679
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.35858510172702124
+    },
+    {
+      "slot": 6,
+      "hit": false,
+      "margin": 0.07824296309525275
+    },
+    {
+      "slot": 5,
+      "hit": false,
+      "margin": 0.2018011463411416
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.23584235278660776
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.19284914040612067
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.11449335648415404
+    }
+  ],
+  "reason": "pool_exhausted",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261216_103610\\piano_block_1.npz"
+}

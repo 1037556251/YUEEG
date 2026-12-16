@@ -8,24 +8,83 @@
 import argparse
 import logging
 import math
+import os
 import random
+import faulthandler
+import subprocess
 import sys
+import traceback
 import threading
 import time
 from pathlib import Path
+from collections import deque
+
+
+# pythonw 启动时 sys.stdout/stderr 是 None，任何 print 都会抛 AttributeError。
+# 这里兜到文件里（而不是 devnull），这样静默启动崩了还能从日志里看到 traceback。
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _fallback_stream = open(
+            Path(__file__).resolve().parent / "pythonw_output.log", "a", encoding="utf-8")
+    except Exception:
+        _fallback_stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = _fallback_stream
+    if sys.stderr is None:
+        sys.stderr = _fallback_stream
+
+_CRASH_LOG = Path(__file__).resolve().parent / "crash.log"
+try:
+    _crash_handle = open(_CRASH_LOG, "a", encoding="utf-8")
+    faulthandler.enable(file=_crash_handle, all_threads=True)
+except Exception:  # noqa: BLE001
+    _crash_handle = None
+
+
+def _dump_unhandled(exc_type, exc_value, exc_tb):
+    """未捕获异常的落盘钩子。
+
+    PyQt5 在槽里抛异常时会走 sys.excepthook，然后调用 qFatal 让进程直接
+    abort（WER 里表现为 Qt5Core.dll / c0000409）。把栈写进 crash.log，
+    pythonw 启动也能事后查。
+    """
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    try:
+        with open(_CRASH_LOG, "a", encoding="utf-8") as fh:
+            fh.write("\n=== {} 未捕获异常 ===\n".format(
+                time.strftime("%Y-%m-%d %H:%M:%S")))
+            fh.write(text)
+            fh.flush()
+    except Exception:  # noqa: BLE001
+        pass
+    logging.error("未捕获异常：\n%s", text)
+
+
+sys.excepthook = _dump_unhandled
+
+
+def _safe_slot(fn):
+    """把槽包一层 try/except：单帧数据异常不要升级成进程 abort。"""
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:  # noqa: BLE001
+            logging.exception("槽执行异常：%s", getattr(fn, "__name__", fn))
+    return wrapper
+
 
 import numpy as np
 import serial
 from PyQt5 import QtCore
 from PyQt5.QtCore import Qt, QTimer, QRectF
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QKeySequence
+from PyQt5.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen, QKeySequence
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QDialog, QHeaderView, QLabel, QMessageBox, QShortcut,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from scipy.signal import butter, iirnotch, lfilter, lfilter_zi, sosfilt, sosfilt_zi
 
-from src.FBCCA2 import fbcca_realtime, jfpm_realtime
+from src.FBCCA2 import fbcca_realtime, fbcca_realtime_features, jfpm_realtime
 from core import FrameDecoder
 from config import (
     BAUD_RATE, CHANNEL_COUNT, CHANNEL_NAMES, DEFAULT_PORT, SAMPLE_RATE,
@@ -42,6 +101,9 @@ from config import (
     PIANO_SSVEP_TARGET_FREQUENCIES_HZ, PIANO_DISPLAY_REFRESH_RATE_HZ,
     FBCCA_NUM_FILTERBANKS, FBCCA_NUM_HARMONICS,
     PIANO_SSVEP_NUM_FILTERBANKS, PIANO_SSVEP_NUM_HARMONICS,
+    PIANO_USE_JFPM_PHASES, PIANO_SSVEP_TARGET_PHASES_RAD,
+    PIANO_JFPM_LATENCY_SECONDS, PIANO_JFPM_NUM_HARMONICS,
+    PIANO_USE_JFPM_DECODER,
     PIANO_BETA_WINDOW_SECONDS, PIANO_BETA_UPDATE_INTERVAL_SECONDS,
     PIANO_BETA_START_DELAY_SECONDS,
     PIANO_BETA_CONFIRMATIONS, PIANO_BETA_REFRACTORY_SECONDS,
@@ -70,6 +132,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
+
+BUILD_TAG = "2026-12-11-jfpm-linked"
+logging.info("构建版本 %s（预热停流检测/帧同步重置已启用）", BUILD_TAG)
+print("构建版本", BUILD_TAG, flush=True)
 
 
 class SerialThread(QtCore.QThread):
@@ -117,6 +183,7 @@ class SerialThread(QtCore.QThread):
             self.zi_notch[i] = lfilter_zi(self.b_notch, self.a_notch)
         self._last_signal_time = 0.0
         self.invalid_frame_count = 0
+        self._resync_requested = False
 
         # 独立统计锁：串口线程累加计数，UI 线程通过 stats_snapshot() 安全读取。
         self._stats_lock = threading.Lock()
@@ -128,6 +195,24 @@ class SerialThread(QtCore.QThread):
     def _add_stat(self, name, amount=1):
         with self._stats_lock:
             setattr(self, name, getattr(self, name) + amount)
+
+    def request_resync(self):
+        """请求在接收线程里重建帧解码器并清掉输入缓存（帧错位时用）。"""
+        self._resync_requested = True
+
+    def restart_stream(self):
+        """向下位机重发启动指令，尝试恢复推流。"""
+        port = self.serial_port
+        if port is None or not getattr(port, "is_open", False):
+            return False
+        try:
+            with self._write_lock:
+                port.write(b'1')
+                port.flush()
+            return True
+        except Exception:  # noqa: BLE001
+            logging.exception("重发启动指令失败")
+            return False
 
     def stats_snapshot(self):
         """在线程锁保护下读取串口诊断计数快照。"""
@@ -164,6 +249,14 @@ class SerialThread(QtCore.QThread):
             self.connection_changed.emit(True)
 
             while self.running:
+                if self._resync_requested:
+                    self._resync_requested = False
+                    decoder = FrameDecoder()
+                    try:
+                        self.serial_port.reset_input_buffer()
+                    except Exception:  # noqa: BLE001
+                        logging.exception("重置串口输入缓存失败")
+                    logging.warning("串口帧同步已重置（解码器重建、输入缓存清空）")
                 available = self.serial_port.in_waiting
                 chunk = self.serial_port.read(available if available > 0 else 1)
                 if not chunk:
@@ -306,7 +399,7 @@ class BlinkProcessingWorker(QtCore.QThread):
 
     def __init__(self, eeg_data, channels, frequencies, sample_rate, use_svm=False,
                  decoder_mode="fbcca", num_harms=None, num_fbs=None,
-                 phases_rad=None, sub_bands_hz=None):
+                 phases_rad=None, sub_bands_hz=None, latency_seconds=0.0):
         super().__init__()
         # 输入是接收线程环形缓存的快照，复制后与后续采样完全隔离。
         self.eeg_data = np.array(eeg_data, copy=True)
@@ -319,8 +412,10 @@ class BlinkProcessingWorker(QtCore.QThread):
         self.num_fbs = num_fbs
         self.phases_rad = phases_rad
         self.sub_bands_hz = sub_bands_hz
+        self.latency_seconds = float(latency_seconds or 0.0)
 
     def run(self):
+        confidence = None
         try:
             safe_channels = [
                 channel for channel in self.channels
@@ -349,10 +444,11 @@ class BlinkProcessingWorker(QtCore.QThread):
                     selected_data, self.frequencies, self.sample_rate,
                     self.phases_rad, num_harms=self.num_harms,
                     num_fbs=self.num_fbs,
+                    latency_seconds=self.latency_seconds,
                 )
                 method = "JFPM"
             else:
-                index, score = fbcca_realtime(
+                index, fused_scores, _ = fbcca_realtime_features(
                     selected_data,
                     self.frequencies,
                     self.sample_rate,
@@ -362,10 +458,17 @@ class BlinkProcessingWorker(QtCore.QThread):
                              if self.num_fbs is None else self.num_fbs),
                     sub_bands_hz=self.sub_bands_hz,
                 )
+                score = (float(fused_scores[index])
+                         if np.isfinite(fused_scores[index]) else 0.0)
+                others = np.delete(fused_scores, index)
+                others = others[np.isfinite(others)]
+                top_other = float(others.max()) if others.size else 0.0
+                confidence = (score / top_other) if top_other > 1e-12 else float("inf")
                 method = "FBCCA"
             self.result_ready.emit({
                 "index": index,
                 "score": score,
+                "confidence": confidence,
                 "method": method,
                 "frequencies": list(self.frequencies),
             })
@@ -483,6 +586,9 @@ class SSVEPApp(QWidget):
         self.buttonWearCheck.clicked.connect(self._open_wear_check_window)
         self.comboParadigm.currentIndexChanged.connect(self._on_paradigm_changed)
         self.comboDecoder.currentIndexChanged.connect(self._on_decoder_mode_changed)
+        combo_mode = getattr(self, "comboMode", None)
+        if combo_mode is not None:
+            combo_mode.currentIndexChanged.connect(self._on_mode_changed)
 
         if self._serial_port_name:
             self._connect_serial(self._serial_port_name)
@@ -511,6 +617,79 @@ class SSVEPApp(QWidget):
         if paradigm not in ("block", "ring", "circles"):
             return
         self.set_stimulus_paradigm(paradigm)
+
+    def _on_mode_changed(self, _index):
+        """顶部“模式”下拉：切到别的钢琴模式时重启整程序。"""
+        combo = getattr(self, "comboMode", None)
+        if combo is None:
+            return
+        target = combo.currentData()
+        if target == getattr(self, "_mode_name", "acquire"):
+            return
+        self._relaunch_mode(target)
+
+    def _relaunch_mode(self, target):
+        from PyQt5.QtCore import QProcess
+
+        labels = {"acquire": "七键采集", "calibrate": "频率校准",
+                  "single": "单目标随机", "beta": "Beta 连续"}
+        answer = QMessageBox.question(
+            self, "切换模式",
+            "切换到「{}」会重启程序（串口自动重连），确定吗？".format(
+                labels.get(target, target)),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            combo = getattr(self, "comboMode", None)
+            if combo is not None:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(
+                    max(0, combo.findData(getattr(self, "_mode_name", "acquire"))))
+                combo.blockSignals(False)
+            return
+
+        script = Path(__file__).resolve()
+        args = [str(script)]
+        if target == "calibrate":
+            args.append("--piano-calibrate")
+        elif target == "single":
+            args.append("--piano-single-target-random")
+        elif target == "beta":
+            args.append("--piano-beta")
+        else:
+            args.append("--piano")
+        args += ["--paradigm", getattr(self, "paradigm", "circles")]
+        port = getattr(self, "_serial_port_name", None)
+        if port:
+            args[1:1] = ["--port", port]
+
+        exe = sys.executable
+        pythonw = Path(exe).with_name("pythonw.exe")
+        if pythonw.exists():
+            exe = str(pythonw)
+        workdir = script.parent
+        log_path = workdir / "mode_switch.log"
+        try:
+            # 用 python.exe + CREATE_NO_WINDOW 起子进程，把输出落到 mode_switch.log；
+            # pythonw 会把 stdout 置空，一旦有新 print 就静默崩，排查起来完全是黑的。
+            log_handle = open(log_path, "ab")
+            log_handle.write(
+                "\n=== {} : {} -> {} ===\n".format(
+                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                    getattr(self, "_mode_name", "?"), target).encode("utf-8"))
+            log_handle.write(("exe: {}\nargs: {!r}\n".format(exe, args)).encode("utf-8"))
+            log_handle.flush()
+            self._switch_log_handle = log_handle
+            subprocess.Popen(
+                [exe] + args, cwd=str(workdir),
+                stdin=subprocess.DEVNULL, stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception as exc:
+            logging.exception("切换模式启动失败")
+            QMessageBox.warning(self, "切换模式", "新窗口启动失败：{}".format(exc))
+            return
+        logging.info("切换模式：%s → %s", getattr(self, "_mode_name", "?"), target)
+        self.close()
 
     def set_stimulus_paradigm(self, paradigm):
         """切换刺激绘制后端；只允许在试次空闲时切换。"""
@@ -551,6 +730,19 @@ class SSVEPApp(QWidget):
             QMessageBox.information(self, "当前正在进行实验", "请在试次结束后切换识别算法。")
             return
         self._decoder_mode = self.comboDecoder.currentData() or "fbcca"
+        # 钢琴这套（三范式/单目标/校准）自己解码，把选择同步过去；
+        # 下一次试次生效，不需要重启程序。
+        if getattr(self, "piano_mode", False):
+            enabled = self._decoder_mode == "jfpm"
+            self.piano_decode_jfpm = enabled
+            self.piano_use_jfpm_phases = enabled
+            self._refresh_piano_phases()
+            logging.info("钢琴 JFPM 切换：%s（渲染+解码）", enabled)
+            if hasattr(self, "labelStatus"):
+                self.labelStatus.setText(
+                    "钢琴：{}".format(
+                        "JFPM（按初相闪烁 + 相位敏感解码，需先校准潜伏期）"
+                        if enabled else "FBCCA（普通闪烁 + 相位无关解码）"))
 
     def _toggle_training_capture(self, enabled):
         self.buttonTraining.setText("训练采集：开启" if enabled else "训练采集：关闭")
@@ -787,16 +979,64 @@ class SSVEPApp(QWidget):
         self._waiting_for_data = True
         self._warmup_required_samples = int(self.orgFs * (self.tlen + 0.5))
         self._warmup_deadline = time.monotonic() + SSVEP_WARMUP_TIMEOUT_SECONDS
+        self._warmup_last_write = None
+        self._warmup_last_growth = time.monotonic()
+        self._warmup_restarted = False
         self.buttonAbove.setEnabled(False)
         self.buttonAbove.setText("准备中…")
         QTimer.singleShot(50, self._poll_serial_warmup)
 
     def _poll_serial_warmup(self):
+        try:
+            self._poll_warmup_body()
+        except Exception as error:  # noqa: BLE001
+            logging.exception("预热轮询异常")
+            self._cancel_warmup("预热过程出错：{}".format(error))
+
+    def _poll_warmup_body(self):
         if not self._waiting_for_data:
             return
+        self._warmup_last_growth = getattr(
+            self, "_warmup_last_growth", time.monotonic())
+        self._warmup_restarted = getattr(self, "_warmup_restarted", False)
+        self._warmup_last_write = getattr(self, "_warmup_last_write", None)
         if (self.serial_thread is None or not self.serial_thread.isRunning()
                 or not self._serial_connected):
             self._cancel_warmup("设备未就绪或数据流已断开，请检查下位机和串口连接。")
+            return
+
+        write_index = self.serial_thread.get_write_index()
+        if self._warmup_last_write is None or write_index > self._warmup_last_write:
+            self._warmup_last_write = write_index
+            self._warmup_last_growth = time.monotonic()
+        elif time.monotonic() - self._warmup_last_growth > 1.5:
+            if not self._warmup_restarted:
+                self._warmup_restarted = True
+                sent = self.serial_thread.restart_stream()
+                self.serial_thread.request_resync()
+                stats = self.serial_thread.stats_snapshot()
+                self.labelStatus.setText(
+                    "数据流停止（收 {} 字节 / {} 帧），已{}启动指令并重置帧同步，等待数据…".format(
+                        stats.get("rx_bytes_total", 0),
+                        stats.get("valid_frames", 0),
+                        "重发" if sent else "无法发送"))
+                self._warmup_last_growth = time.monotonic()
+                QTimer.singleShot(50, self._poll_serial_warmup)
+                return
+            stats = self.serial_thread.stats_snapshot()
+            self._cancel_warmup(
+                "数据流已停止：最近 {:.1f} 秒没有收到新采样"
+                "（写索引停在 {}，缓存 {} 点）。\n\n"
+                "已自动重发启动指令并重置帧同步仍无新帧。\n"
+                "累计接收 {} 字节、有效帧 {}、NaN/Inf 帧 {}、帧尾错误 {}。\n\n"
+                "若字节数仍在增长说明是数据格式/帧同步问题；"
+                "若字节数也不动，则是下位机停了推流，请检查供电与连接。".format(
+                    time.monotonic() - self._warmup_last_growth,
+                    write_index, self.serial_thread.available_samples,
+                    stats.get("rx_bytes_total", 0),
+                    stats.get("valid_frames", 0),
+                    stats.get("nan_inf_frames", 0),
+                    stats.get("tail_error_frames", 0)))
             return
 
         available = self.serial_thread.available_samples
@@ -1061,11 +1301,16 @@ class SSVEPApp(QWidget):
         for position, button in enumerate(self.buttons):
             button.changeColor("#E8B04B" if position == index else "white")
 
-        logging.info("识别结果：%s F%d %.2fHz 分数 %.4f", method, index + 1, frequency, score)
-        self.on_target_recognized(index)
+        confidence = result.get("confidence")
+        logging.info("识别结果：%s F%d %.2fHz 分数 %.4f 置信度 %s",
+                     method, index + 1, frequency, score, confidence)
+        self.on_target_recognized(index, confidence)
 
-    def on_target_recognized(self, index):
-        """供实验模式把分类结果接到对应任务逻辑。"""
+    def on_target_recognized(self, index, confidence=None):
+        """供实验模式把分类结果接到对应任务逻辑。
+
+        confidence 为当前窗口 top/second 判别比，供界面做信号质量监控。
+        """
 
     def _show_result_error(self, message):
         self.labelFreq.setText("—")
@@ -1135,10 +1380,28 @@ class PianoCompareController:
         self.trial_result_index = None
         self.prediction_streak_index = None
         self.prediction_streak_count = 0
+        # 滚动置信度监控：每窗口记录 top/second，用 20 窗中位数检测信号质量漂移。
+        self.conf_window = deque(maxlen=20)
+        # 实时准确率：按试次记，每个试次只用"最新一窗"的猜测，避免逐窗重复计数
+        self.trial_verdict = {}
+        # 分目标准确率：true_index → [命中数, 总次数]
+        self.key_verdict = {}
+        self.conf_baseline = None
+        self.conf_warned = False
+        # 信号质量：开采前静息 RMS 基线 + 运行期每 N 试次复查。
+        self.quality_state = "idle"          # idle / rest / ready / running / blocked
+        self.quality_baseline = None         # 每通道 RMS 基线（µV），取自运行初期若干试次
+        self.quality_run_samples = []        # 运行初期空闲段 RMS 样本，用来建立基线
+        self.quality_rest_start = None       # 静息窗口起点（帧索引）
+        self.quality_rest_read = None        # 静息窗口已累计到的帧索引
+        self.quality_rest_sum_sq = None      # 静息窗口平方和（每通道）
+        self.quality_rest_count = 0          # 静息窗口已累计样本数
+        self.quality_rest_deadline = None    # 静息结束时刻（monotonic）
+        self.quality_last_check_trial = 0    # 上次复查时的试次号
         self.capture_timer = QTimer(app)
         self.capture_timer.setTimerType(Qt.PreciseTimer)
         self.capture_timer.setInterval(PIANO_COMPARE_CAPTURE_INTERVAL_MS)
-        self.capture_timer.timeout.connect(self.capture_samples)
+        self.capture_timer.timeout.connect(_safe_slot(self.capture_samples))
 
     def start(self):
         app = self.app
@@ -1191,17 +1454,30 @@ class PianoCompareController:
                     PIANO_COMPARE_UPDATE_INTERVAL_SECONDS
                 ),
                 "visual_latency_seconds": float(PIANO_COMPARE_LATENCY_SECONDS),
+                "target_phases_rad": [
+                    float(value) * math.pi for value in self.app.key_phr[0]
+                ] if getattr(self.app, "key_phr", None) else [],
+                "jfpm_phases_enabled": bool(
+                    getattr(self.app, "piano_use_jfpm_phases", False)
+                ),
+                "decoder_mode": (
+                    "jfpm" if getattr(self.app, "piano_decode_jfpm", False)
+                    else "fbcca"
+                ),
+                "jfpm_latency_seconds": float(
+                    getattr(self.app, "piano_jfpm_latency_seconds", 0.0)
+                ),
             },
         )
         self.recorder.add_event("stimulation_start", start_index,
                                 paradigm=app.paradigm)
         self.begin_trial(start_index)
-        self.capture_timer.start()
         app.labelStatus.setText(
             "三范式采集记录中：{}；按七个白键顺序各完成 {} 次后可切换范式。".format(
                 app.paradigm, PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY
             )
         )
+        self.capture_timer.start()
 
     def trial_total(self):
         """本次采集的总试次数（单目标随机按序列长度，三范式按键数×重复数）。"""
@@ -1220,6 +1496,14 @@ class PianoCompareController:
             label.setText("第 {}/{} 次 · {}".format(self.trial_number, total, status))
         else:
             label.setText("第 {}/{} 次".format(self.trial_number, total))
+
+    def request_trial(self):
+        """空格推进：会话进行中且上一试次已结束时，开始下一个试次。"""
+        if self.recorder is None or self.trial_open:
+            return
+        if getattr(self, "paused", False):
+            return
+        self.begin_trial()
 
     def begin_trial(self, sample_index=None):
         """记录一次由空格触发的独立刺激起点。"""
@@ -1397,6 +1681,7 @@ class PianoCompareController:
             app.labelStatus.setText("数据记录失败：{}".format(error))
             self.stop_stimulation()
             self.finish("capture_error", capture_final=False)
+            return
 
     def _collect_samples(self):
         app = self.app
@@ -1476,11 +1761,17 @@ class PianoCompareController:
             if (getattr(app, "piano_single_target_mode", False) and
                     self.window_index == len(time_windows) - 1):
                 self.final_window_end_index = end_index
+            decode_jfpm = bool(getattr(app, "piano_decode_jfpm", False))
             worker = BlinkProcessingWorker(
                 eeg_data, app._channel, app.key_fre[0], app.orgFs,
                 use_svm=False,
-                num_harms=PIANO_SSVEP_NUM_HARMONICS,
+                decoder_mode=("jfpm" if decode_jfpm else "fbcca"),
+                num_harms=(PIANO_JFPM_NUM_HARMONICS if decode_jfpm
+                           else PIANO_SSVEP_NUM_HARMONICS),
                 num_fbs=PIANO_SSVEP_NUM_FILTERBANKS,
+                phases_rad=([phase * math.pi for phase in app.key_phr[0]]
+                            if decode_jfpm and getattr(app, "key_phr", None) else None),
+                latency_seconds=PIANO_JFPM_LATENCY_SECONDS,
             )
             app._processing_blink = True
             app._blink_worker = worker
@@ -1514,15 +1805,58 @@ class PianoCompareController:
         if "error" in result:
             self.pending_window = None
 
-    def on_target_recognized(self, index):
+    def _track_confidence(self, confidence):
+        """滚动监控窗口置信度，判断信号质量是否明显下降。
+
+        置信度 = 当前窗口第一名得分 / 第二名得分。它衡量本窗口判决的
+        判别裕度，而不是绝对信号强度；中位数明显下降意味着试次变得更
+        “模棱两可”，是最贴近主观“不稳定”的在线指标。
+        """
+        if confidence is None or not np.isfinite(confidence) or confidence > 1e3:
+            return
+        self.conf_window.append(float(confidence))
+        if len(self.conf_window) < self.conf_window.maxlen:
+            return
+        median_conf = float(np.median(self.conf_window))
+        if self.conf_baseline is None:
+            self.conf_baseline = median_conf
+            return
+        if self.conf_baseline <= 0:
+            return
+        ratio = median_conf / self.conf_baseline
+        if ratio < 0.75 and not self.conf_warned:
+            self.conf_warned = True
+            self.app.labelStatus.setText(
+                "信号质量下降：置信度中位 {:.2f}（基线 {:.2f}，低 {:.0f}%），"
+                "建议休息或重新校准".format(
+                    median_conf, self.conf_baseline, (1.0 - ratio) * 100.0)
+            )
+            self.app.labelStatus.setStyleSheet("color: #E06C75; font-size: 13px;")
+        elif ratio >= 0.9 and self.conf_warned:
+            self.conf_warned = False
+            self.app.labelStatus.setText(
+                "信号质量已恢复：置信度中位 {:.2f}（基线 {:.2f}）".format(
+                    median_conf, self.conf_baseline)
+            )
+            self.app.labelStatus.setStyleSheet("color: #4CC2C4; font-size: 13px;")
+
+    def on_target_recognized(self, index, confidence=None):
         app = self.app
         pending = self.pending_window
         labels = app.target_labels()
         if (self.trial_score_index is None or
                 not 0 <= int(index) < len(labels)):
             return
+        self._track_confidence(confidence)
         true_index = pending.get("true_index") if pending else None
         correct = true_index is not None and int(index) == int(true_index)
+        if self.trial_id is not None and true_index is not None:
+            self.trial_verdict[self.trial_id] = bool(correct)
+            bucket = self.key_verdict.setdefault(int(true_index), [0, 0])
+            bucket[1] += 1
+            if correct:
+                bucket[0] += 1
+            self._refresh_key_accuracy()
         # 连续相同判决达到确认次数后锁定本试次最终结果，屏幕不再逐窗刷新，
         # 避免把"当前窗口猜测"误读成"本次试次结果"。
         if self.trial_result_index is None:
@@ -1544,22 +1878,24 @@ class PianoCompareController:
                         consecutive_count=self.prediction_streak_count,
                     )
                 app.labelScore.setText(
-                    "第 {}/{} 次 · 已确认：{}（{}）".format(
+                    "第 {}/{} 次 · 已确认：{}（{}）· {}".format(
                         self.trial_number,
                         len(labels) * PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
                         labels[int(index)],
                         "正确" if correct else "错误",
+                        self._accuracy_text(),
                     )
                 )
                 self.refresh_trial_label("已确认")
         if self.trial_result_index is None:
             app.labelScore.setText(
-                "第 {}/{} 次 · 白键 {} · 窗口 {:.2f}s · 识别 {}（{}）".format(
+                "第 {}/{} 次 · 白键 {} · 窗口 {:.2f}s · 识别 {}（{}）· {}".format(
                     self.trial_number,
                     len(labels) * PIANO_COMPARE_REPETITIONS_PER_WHITE_KEY,
                     labels[self.trial_score_index],
                     pending["window_seconds"] if pending else 0.0,
                     labels[int(index)], "正确" if correct else "错误",
+                    self._accuracy_text(),
                 )
             )
             self.refresh_trial_label()
@@ -1583,6 +1919,39 @@ class PianoCompareController:
                 correct=bool(correct),
             )
         self.pending_window = None
+
+    def _refresh_key_accuracy(self):
+        """把 7 个目标各自的准确率写到 labelHistory（自动换行那一行）。"""
+        label = getattr(self.app, "labelHistory", None)
+        if label is None:
+            return
+        try:
+            labels = self.app.target_labels()
+        except Exception:  # noqa: BLE001
+            return
+        parts = []
+        for index, name in enumerate(labels):
+            right, total = self.key_verdict.get(index, [0, 0])
+            if total == 0:
+                parts.append("{} —".format(name))
+            else:
+                parts.append("{} {:.0f}%（{}/{}）".format(
+                    name, 100.0 * right / total, right, total))
+        label.setText("各键准确率：" + " · ".join(parts))
+
+    def _accuracy_text(self):
+        """实时准确率：全部已开试次 + 最近 10 个试次。"""
+        values = list(self.trial_verdict.values())
+        if not values:
+            return "准确率 —"
+        total = len(values)
+        right = sum(1 for v in values if v)
+        text = "准确率 {:.1f}%（{}/{}）".format(100.0 * right / total, right, total)
+        recent = values[-10:]
+        if len(recent) >= 5:
+            text += " · 近 {} 次 {:.0f}%".format(
+                len(recent), 100.0 * sum(1 for v in recent if v) / len(recent))
+        return text
 
     def after_worker(self):
         self.complete_if_ready()
@@ -1776,11 +2145,11 @@ class PianoSingleTargetController(PianoCompareController):
                 )
             )
 
-    def on_target_recognized(self, index):
+    def on_target_recognized(self, index, confidence=None):
         if not 0 <= int(index) < 7:
-            return super().on_target_recognized(index)
+            return super().on_target_recognized(index, confidence)
         prediction = int(index)
-        super().on_target_recognized(prediction)
+        super().on_target_recognized(prediction, confidence)
         self.last_prediction_index = prediction
 
     def _sync_piano_target(self):
@@ -1811,11 +2180,18 @@ class PianoSSVEPApp(SSVEPApp):
     beta_mode = False
     piano_compare_mode = False
     piano_single_target_mode = False
+    piano_calibration_mode = False
 
     def __init__(self):
         super().__init__()
         self.beta_mode = bool(type(self).beta_mode)
         self.piano_compare_mode = bool(type(self).piano_compare_mode)
+        self.piano_decode_jfpm = bool(PIANO_USE_JFPM_DECODER)
+        self.piano_use_jfpm_phases = self.piano_decode_jfpm
+        # 识别算法下拉里选 "JFPM（实验）" 时，钢琴采集/校准也切到相位敏感解码。
+        if str(getattr(self, "_decoder_mode", "fbcca")).lower() == "jfpm":
+            self.piano_decode_jfpm = True
+        self.piano_jfpm_latency_seconds = float(PIANO_JFPM_LATENCY_SECONDS)
         self.piano_single_target_mode = bool(type(self).piano_single_target_mode)
         self._beta_mode_before_compare = self.beta_mode
         self._single_mode_restore_beta = self.beta_mode
@@ -1826,6 +2202,8 @@ class PianoSSVEPApp(SSVEPApp):
         self._compare_trial_active = False
         self._piano_target_labels = ["C", "D", "E"]
         self._piano_target_frequencies = list(PIANO_SSVEP_TARGET_FREQUENCIES_HZ[:3])
+        self._calibration_phases = None
+        self._calibration_result = None
         self._beta_timer = QTimer(self)
         self._beta_timer.setTimerType(Qt.PreciseTimer)
         update_seconds = (
@@ -1833,7 +2211,7 @@ class PianoSSVEPApp(SSVEPApp):
             else PIANO_BETA_UPDATE_INTERVAL_SECONDS
         )
         self._beta_timer.setInterval(max(1, int(round(update_seconds * 1000))))
-        self._beta_timer.timeout.connect(self._process_beta_window)
+        self._beta_timer.timeout.connect(_safe_slot(self._process_beta_window))
         self._beta_candidate = None
         self._beta_candidate_count = 0
         self._beta_latched_target = None
@@ -1855,12 +2233,113 @@ class PianoSSVEPApp(SSVEPApp):
     def target_labels(self):
         return list(self._piano_target_labels)
 
+    def apply_calibration_result(self, result) -> bool:
+        """把一次频率校准的结果套到采集窗口上。
+
+        需要 7 个槽位全部锁定才生效；缺槽位时返回 False，采集继续用
+        ``config.PIANO_SSVEP_TARGET_FREQUENCIES_HZ``。
+        """
+        if not result:
+            return False
+        frequencies = result.get("frequencies_hz") or result.get("fixed_hz") or []
+        if len(frequencies) != 7 or any(value is None for value in frequencies):
+            logging.warning("校准结果未填满 7 个槽位，采集沿用配置文件频率")
+            return False
+        frequencies = [float(value) for value in frequencies]
+        # PIANO_USE_JFPM_PHASES 关掉时只套频率，相位一律回到旧的两两 90° 交替。
+        use_jfpm = bool(PIANO_USE_JFPM_PHASES)
+        if use_jfpm:
+            phases = result.get("phases_rad")
+            if not phases or len(phases) != 7:
+                phases = [2.0 * math.pi * ((3 * index) % 7) / 7
+                          for index in range(7)]
+            phases = [float(value) for value in phases]
+            self._calibration_phases = list(phases)
+        else:
+            phases = [index * 0.5 * math.pi for index in range(7)]
+            self._calibration_phases = None
+        self._calibration_result = result
+        self.piano_decode_jfpm = bool(use_jfpm)
+        self.piano_use_jfpm_phases = self.piano_decode_jfpm
+        self._piano_target_labels = ["C", "D", "E", "F", "G", "A", "B"]
+        self._piano_target_frequencies = list(frequencies)
+        self._frequencies = list(frequencies)
+        self.key_fre = [list(frequencies)]
+        self.key_phr = [[value / math.pi for value in phases]]
+        piano = getattr(self, "piano", None)
+        if piano is not None:
+            piano.set_comparison_mode(True)
+            piano.set_target_frequencies(frequencies)
+            piano.set_target_phases(phases)
+        self._setup_stimulus_backend()
+        if hasattr(self, "labelStatus"):
+            self.labelStatus.setText(
+                "已套用频率校准 {}：{}；相位{}".format(
+                    result.get("session_id", "?"),
+                    "、".join("{:.3f}".format(value) for value in frequencies),
+                    "已开" if use_jfpm else "已关"))
+
+
+        logging.info("套用校准结果：%s 相位已开=%s", frequencies, use_jfpm)
+        return True
+
+    def _apply_latest_calibration(self):
+        """启动采集窗口时套用最近一次完成的校准表（没有就保持配置表）。"""
+        try:
+            from piano_calibrate import load_latest_result
+        except Exception:  # noqa: BLE001
+            logging.exception("加载校准结果模块失败")
+            return
+        result = load_latest_result()
+        if not result:
+            return
+        if self.apply_calibration_result(result):
+            self.labelStatus.setText(
+                "已套用上次频率校准 {}；要换表请先在启动时做校准。".format(
+                    result.get("session_id", "?")))
+
+    def _refresh_piano_phases(self):
+        """按当前 JFPM 开关重算初相，并推给渲染层与刺激后端。"""
+        frequencies = list(getattr(self, "_piano_target_frequencies", None) or [])
+        if not frequencies:
+            return
+        phases = self._piano_phases(len(frequencies))
+        self.key_phr = [[phase / math.pi for phase in phases]]
+        piano = getattr(self, "piano", None)
+        if piano is not None and hasattr(piano, "set_target_phases"):
+            try:
+                piano.set_target_phases(phases)
+            except Exception:  # noqa: BLE001
+                logging.exception("刷新钢琴初相失败")
+        try:
+            self._setup_stimulus_backend()
+        except Exception:  # noqa: BLE001
+            logging.exception("刷新刺激后端失败")
+
+    def _piano_phases(self, count):
+        """返回 count 个目标的初相（弧度）。
+
+        优先级：本次校准结果 > JFPM 配置表 > 旧的两两 90° 交替。
+        """
+        calibration_phases = getattr(self, "_calibration_phases", None)
+        if (calibration_phases is not None and
+                len(calibration_phases) == count):
+            return tuple(float(value) for value in calibration_phases)
+        if (getattr(self, "piano_use_jfpm_phases", PIANO_USE_JFPM_PHASES) and
+                count == len(PIANO_SSVEP_TARGET_PHASES_RAD)):
+            return tuple(float(value) for value in PIANO_SSVEP_TARGET_PHASES_RAD)
+        return tuple(index * 0.5 * math.pi for index in range(count))
+
     def _on_piano_targets_changed(self, roots, frequencies):
+        logging.info("钢琴目标：%s -> %s", list(roots), list(frequencies))
         self._piano_target_labels = list(roots)
         self._piano_target_frequencies = list(frequencies)
         self._frequencies = list(frequencies)
         self.key_fre = [list(frequencies)]
-        self.key_phr = [[(index * 0.5) % 1.0 for index in range(len(frequencies))]]
+        phases = self._piano_phases(len(frequencies))
+        self.key_phr = [[phase / math.pi for phase in phases]]
+        if hasattr(self, "piano") and hasattr(self.piano, "set_target_phases"):
+            self.piano.set_target_phases(phases)
         self._setup_stimulus_backend()
         if hasattr(self, "labelScore"):
             self.labelScore.setText(
@@ -1904,6 +2383,15 @@ class PianoSSVEPApp(SSVEPApp):
 
     def initEvent(self):
         super().initEvent()
+        combo = getattr(self, "comboDecoder", None)
+        if combo is not None:
+            index = combo.findData("jfpm" if self.piano_decode_jfpm else "fbcca")
+            if index >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(index)
+                combo.blockSignals(False)
+            combo.setToolTip(
+                "钢琴采集/校准用自己的解码器；选 JFPM 需要先做视觉潜伏期校准")
         self.buttonBetaMode.clicked.connect(self._set_beta_mode)
         self.buttonSingleTargetMode.clicked.connect(self._set_single_target_mode)
         self.editSessionId.editingFinished.connect(self._on_compare_session_changed)
@@ -1912,7 +2400,11 @@ class PianoSSVEPApp(SSVEPApp):
             from piano_ssvep import SSVEP_Piano
             self.piano = SSVEP_Piano(
                 hosted=True, beta_mode=self.beta_mode,
-                comparison_mode=self.piano_compare_mode,
+                # 采集模式（非 Beta）固定 7 个白键目标；Beta 仍按曲谱根音
+                comparison_mode=(
+                    self.piano_compare_mode
+                    or (not self.beta_mode and not self.piano_single_target_mode)
+                ),
                 single_target_mode=self.piano_single_target_mode,
                 target_frequencies_hz=(
                     PIANO_SINGLE_TARGET_FREQUENCIES_HZ
@@ -1938,29 +2430,53 @@ class PianoSSVEPApp(SSVEPApp):
             )
             self.close()
             raise
+        # 240 Hz 这类帧率除不尽毫秒（1000/240=4.17 ms），QTimer 只能填整数毫秒，
+        # 直接 setInterval(4) 会跑成 250 Hz。改成按绝对时间轴排下一帧，误差不累积。
+        # 钢琴构造时就会回调 _on_piano_targets_changed，那时 self.piano 还没赋值，
+        # 初相没设进去；这里补一次。
+        try:
+            self.piano.set_target_phases(
+                self._piano_phases(len(self.piano.target_frequencies)))
+        except Exception:  # noqa: BLE001
+            logging.exception("设置钢琴初相失败")
+        self._piano_frame_period = 1.0 / float(PIANO_DISPLAY_REFRESH_RATE_HZ)
+        self._piano_next_deadline = None
         self._piano_timer = QTimer(self)
         self._piano_timer.setTimerType(Qt.PreciseTimer)
-        interval = max(1, int(round(1000.0 / PIANO_DISPLAY_REFRESH_RATE_HZ)))
-        self._piano_timer.setInterval(interval)
-        self._piano_timer.timeout.connect(self._update_piano)
-        self._piano_timer.start()
+        self._piano_timer.setSingleShot(True)
+        self._piano_timer.timeout.connect(_safe_slot(self._update_piano))
+        self._piano_next_deadline = time.perf_counter()
+        self._piano_timer.start(0)
         if self.piano_single_target_mode:
             self._single_target_controller.reset_sequence()
+        if not (self.piano_calibration_mode or self.piano_single_target_mode or
+                self.beta_mode):
+            self._apply_latest_calibration()
 
     def eventFilter(self, watched, event):
         """编号框有焦点时拦截空格，避免空格被当作编号字符输入。"""
         if (watched is getattr(self, "editSessionId", None) and
-                event.type() == QtCore.QEvent.KeyPress and
-                event.key() == Qt.Key_Space and
-                (self.piano_single_target_mode or self.piano_compare_mode)):
-            self._on_space_shortcut()
-            return True
+                event.type() == QtCore.QEvent.KeyPress):
+            if (event.key() == Qt.Key_Space and
+                    (self.piano_single_target_mode or self.piano_compare_mode)):
+                self._on_space_shortcut()
+                return True
         return super().eventFilter(watched, event)
 
     def _update_piano(self):
+        now = time.perf_counter()
         self.piano.update_frame()
         if not self.piano.running:
             self.close()
+            return
+        if self._piano_next_deadline is None:
+            self._piano_next_deadline = now
+        self._piano_next_deadline += self._piano_frame_period
+        # 落后超过 50 ms 说明被系统调度打断，重新对齐，避免连续补帧刷屏。
+        if self._piano_next_deadline < now - 0.05:
+            self._piano_next_deadline = now + self._piano_frame_period
+        delay_ms = int(round((self._piano_next_deadline - now) * 1000.0))
+        self._piano_timer.start(max(0, delay_ms))
 
     def _begin_blink_timer(self):
         self._compare_trial_active = bool(
@@ -2156,6 +2672,9 @@ class PianoSSVEPApp(SSVEPApp):
         )
         self._warmup_required_samples = int(self.orgFs * window_seconds)
         self._warmup_deadline = time.monotonic() + SSVEP_WARMUP_TIMEOUT_SECONDS
+        self._warmup_last_write = None
+        self._warmup_last_growth = time.monotonic()
+        self._warmup_restarted = False
         self.buttonAbove.setEnabled(False)
         self.buttonAbove.setText("准备中…")
         QTimer.singleShot(50, self._poll_serial_warmup)
@@ -2232,10 +2751,13 @@ class PianoSSVEPApp(SSVEPApp):
             worker = BlinkProcessingWorker(
                 eeg_data, self._channel, self.key_fre[0], self.orgFs,
                 use_svm=False,
-                decoder_mode=self._decoder_mode,
-                num_harms=PIANO_SSVEP_NUM_HARMONICS,
+                decoder_mode=("jfpm" if PIANO_USE_JFPM_DECODER
+                              else self._decoder_mode),
+                num_harms=(PIANO_JFPM_NUM_HARMONICS if PIANO_USE_JFPM_DECODER
+                           else PIANO_SSVEP_NUM_HARMONICS),
                 num_fbs=PIANO_SSVEP_NUM_FILTERBANKS,
                 phases_rad=[phase * math.pi for phase in self.key_phr[0]],
+                latency_seconds=PIANO_JFPM_LATENCY_SECONDS,
             )
             self._processing_blink = True
             self._blink_worker = worker
@@ -2265,10 +2787,13 @@ class PianoSSVEPApp(SSVEPApp):
             worker = BlinkProcessingWorker(
                 eeg_data, self._channel, self.key_fre[0], self.orgFs,
                 use_svm=False,
-                decoder_mode=self._decoder_mode,
-                num_harms=PIANO_SSVEP_NUM_HARMONICS,
+                decoder_mode=("jfpm" if PIANO_USE_JFPM_DECODER
+                              else self._decoder_mode),
+                num_harms=(PIANO_JFPM_NUM_HARMONICS if PIANO_USE_JFPM_DECODER
+                           else PIANO_SSVEP_NUM_HARMONICS),
                 num_fbs=PIANO_SSVEP_NUM_FILTERBANKS,
                 phases_rad=[phase * math.pi for phase in self.key_phr[0]],
+                latency_seconds=PIANO_JFPM_LATENCY_SECONDS,
             )
             self._processing_blink = True
             self._blink_worker = worker
@@ -2369,11 +2894,11 @@ class PianoSSVEPApp(SSVEPApp):
             self.piano.stop_hosted_stimulation()
         super().end_blink()
 
-    def on_target_recognized(self, index):
+    def on_target_recognized(self, index, confidence=None):
         if self.piano_single_target_mode:
-            return self._single_target_controller.on_target_recognized(index)
+            return self._single_target_controller.on_target_recognized(index, confidence)
         if self.piano_compare_mode:
-            return self._compare_controller.on_target_recognized(index)
+            return self._compare_controller.on_target_recognized(index, confidence)
         if not self.beta_mode:
             accepted = self.piano.submit_ssvep_result(index)
             if not accepted:
@@ -2542,7 +3067,10 @@ class PianoSingleTargetRandomSSVEPApp(PianoSSVEPApp):
         self._piano_target_frequencies = list(frequencies)
         self._frequencies = list(frequencies)
         self.key_fre = [list(frequencies)]
-        self.key_phr = [[(index * 0.5) % 1.0 for index in range(len(frequencies))]]
+        phases = self._piano_phases(len(frequencies))
+        self.key_phr = [[phase / math.pi for phase in phases]]
+        if hasattr(self, "piano") and hasattr(self.piano, "set_target_phases"):
+            self.piano.set_target_phases(phases)
         self._setup_stimulus_backend()
         if hasattr(self, "labelScore"):
             self.labelScore.setText("随机单目标采集：每个目标 {} 次".format(
@@ -2552,6 +3080,215 @@ class PianoSingleTargetRandomSSVEPApp(PianoSSVEPApp):
             self.labelTrial.setText("第 0/{} 次 · 按空格开始".format(
                 len(frequencies) * int(PIANO_SINGLE_TARGET_REPETITIONS)
             ))
+
+
+class PianoCalibrationSSVEPApp(PianoSSVEPApp):
+    """频率校准入口：7 键同时呈现，逐个槽位试选，最后整体验收。
+
+    与三范式采集分开：配置走 ``config_calib``，数据落
+    ``data_save/piano_calibration/``，状态机在 ``piano_calibrate``。
+    """
+
+    beta_mode = False
+    piano_compare_mode = False
+    piano_single_target_mode = False
+    piano_calibration_mode = True
+    flow_mode = False          # True：校准完（或跳过）自动切到采集窗口
+
+    def __init__(self):
+        super().__init__()
+        from piano_calibrate import PianoCalibrationController
+        self._calibration_controller = PianoCalibrationController(self)
+        self._calibration_controller.on_finished = self._on_calibration_finished
+        self._calib_problems = []
+        self._switching = False
+        self._launch_port = None
+        self._acquisition_window = None
+
+    def _on_piano_targets_changed(self, roots, frequencies):
+        # 曲谱根音只决定钢琴键盘显示；校准的刺激频率固定是 7 个槽位，
+        # 否则会跟着当前小节的不同根音变成 3 个、5 个方块。
+        self._piano_target_labels = list(roots)
+        self._apply_calibration_composition()
+
+    def _add_skip_button(self):
+        from PyQt5.QtWidgets import QPushButton
+        button = QPushButton("跳过校准，直接采集")
+        button.setMinimumHeight(48)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setStyleSheet(
+            "QPushButton { background: #3B4A55; border: 1px solid #7A8C9E; "
+            "border-radius: 8px; padding: 8px 16px; font-size: 16px; }"
+        )
+        button.setToolTip("不校准，直接用 config.PIANO_SSVEP_TARGET_FREQUENCIES_HZ")
+        button.clicked.connect(self._skip_calibration)
+        anchor = (getattr(self, "buttonSingleTargetMode", None) or
+                  getattr(self, "buttonBetaMode", None))
+        parent = anchor.parentWidget() if anchor is not None else None
+        layout = parent.layout() if parent is not None else None
+        if layout is not None:
+            layout.insertWidget(0, button)
+        else:
+            button.setParent(self)
+            button.move(24, 24)
+            button.show()
+        self.buttonSkipCalibration = button
+
+    def _skip_calibration(self):
+        if self._switching:
+            return
+        controller = self._calibration_controller
+        self._switching = True
+        try:
+            if controller.recorder is not None:
+                controller.finish("skipped_by_user")
+        except Exception:
+            logging.exception("跳过校准时收尾失败")
+        finally:
+            self._switching = False
+        # 同进程换窗在真机上会让 Qt5Core 崩（WER: AppCrash ... Qt5Core.dll），
+        # 改成重启一个采集子进程，校准窗自己退出。
+        if self._restart_into_acquisition(apply_latest=False):
+            QApplication.quit()
+
+    def _on_calibration_finished(self, payload):
+        if self._switching:
+            return
+        if not self.flow_mode:
+            return
+        result_path = (payload or {}).get("result_path")
+        logging.info("校准完成：%s（结果 %s）", (payload or {}).get("reason"), result_path)
+        if self._restart_into_acquisition(apply_latest=True):
+            QApplication.quit()
+
+    def _restart_into_acquisition(self, apply_latest=True):
+        """重启到采集模式（子进程）。
+
+        真机上同进程销毁校准窗再建采集窗会让 Qt5Core 崩（WER 里
+        pythonw.exe / python.exe + Qt5Core.dll），所以这里只负责起子进程、
+        写日志，然后让本进程退出。
+        """
+        script = Path(__file__).resolve()
+        args = [str(script), "--piano", "--paradigm", self.paradigm]
+        args.append("--resume-acquisition" if apply_latest else "--skip-calibration")
+        port = self._launch_port or getattr(self, "_serial_port_name", None)
+        if port:
+            args[1:1] = ["--port", port]
+
+        exe = sys.executable
+        pythonw = Path(exe).with_name("pythonw.exe")
+        if pythonw.exists():
+            exe = str(pythonw)
+        log_path = script.parent / "acquisition.log"
+        try:
+            log_handle = open(log_path, "ab")
+            log_handle.write(
+                "\n=== {} : {} -> acquire ===\n".format(
+                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                    getattr(self, "_mode_name", "?")).encode("utf-8"))
+            log_handle.write(("exe: {}\nargs: {!r}\n".format(exe, args)).encode("utf-8"))
+            log_handle.flush()
+            self._switch_log_handle = log_handle
+            subprocess.Popen(
+                [exe] + args, cwd=str(script.parent),
+                stdin=subprocess.DEVNULL, stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception:  # noqa: BLE001
+            logging.exception("重启采集窗口失败")
+            QMessageBox.critical(
+                None, "切换到采集失败",
+                "新窗口启动失败，详见 acquisition.log")
+            return False
+        logging.info("校准流程：已启动采集子进程（套用校准=%s，日志 acquisition.log）",
+                     apply_latest)
+        return True
+
+    def _apply_calibration_composition(self):
+        controller = getattr(self, "_calibration_controller", None)
+        if controller is None:
+            return
+        freqs = controller.composition()
+        self._piano_target_frequencies = list(freqs)
+        self._frequencies = list(freqs)
+        self.key_fre = [list(freqs)]
+        phases = self._piano_phases(len(freqs))
+        self.key_phr = [[phase / math.pi for phase in phases]]
+        if hasattr(self, "piano") and hasattr(self.piano, "set_target_phases"):
+            self.piano.set_target_phases(phases)
+        self._setup_stimulus_backend()
+        logging.info("校准槽位频率（%d 键）：%s", len(freqs), freqs)
+        piano = getattr(self, "piano", None)
+        if piano is not None:
+            for position, key in enumerate(piano.keys):
+                if position < len(freqs):
+                    key.frequency_hz = float(freqs[position])
+            # 键面上显示的数字取的是 piano.target_frequencies，必须一起同步，
+            # 否则槽位频率变了、屏幕上还是旧表。
+            try:
+                piano.set_target_frequencies(freqs)
+            except Exception:  # noqa: BLE001
+                logging.exception("同步钢琴显示频率失败")
+            piano.comparison_target_index = controller.slot
+
+    def initEvent(self):
+        super().initEvent()
+        self._apply_calibration_composition()
+        for name in ("buttonSingleTargetMode", "buttonBetaMode", "buttonMode"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setEnabled(False)
+        # 校准中途换范式会重建键盘、打断槽位试选，直接锁住。
+        combo = getattr(self, "comboParadigm", None)
+        if combo is not None:
+            combo.setEnabled(False)
+        self.setWindowTitle("YuEEG · 频率校准（7 键同时）")
+        try:
+            import config_calib
+            self._calib_problems = config_calib.verify_against_acquisition()
+        except Exception as error:  # noqa: BLE001
+            self._calib_problems = ["校准配置自检失败：{}".format(error)]
+        if self._calib_problems:
+            self.labelStatus.setText(
+                "校准配置与采集不同步（已暂停核对）：" +
+                "；".join(self._calib_problems))
+        else:
+            self.labelStatus.setText(
+                "频率校准就绪：按空格开始；7 键同时闪，先试槽位 1。"
+                + ("（也可点左上角跳过校准直接采集）"
+                   if self.flow_mode else ""))
+        if self.flow_mode:
+            self._add_skip_button()
+        self.labelScore.setText("校准模式：{}".format(
+            "自检通过" if not self._calib_problems else "自检有差异"))
+
+    def _on_space_shortcut(self):
+        controller = self._calibration_controller
+        if controller.recorder is None:
+            self._on_start_clicked()
+            return
+        controller.request_trial()
+
+    def _on_start_clicked(self):
+        controller = self._calibration_controller
+        if controller.recorder is not None:
+            controller.request_trial()
+            return
+        super()._on_start_clicked()
+
+    def _begin_blink_timer(self):
+        controller = self._calibration_controller
+        if controller.recorder is None:
+            controller.start()
+        else:
+            controller.request_trial()
+
+    def closeEvent(self, event):
+        try:
+            if getattr(self, "_calibration_controller", None) is not None:
+                self._calibration_controller.finish("window_closed")
+        finally:
+            super().closeEvent(event)
 
 
 class WearCheckPlot(QWidget):
@@ -2599,6 +3336,8 @@ class WearCheckPlot(QWidget):
             centered = channel_data - np.median(channel_data)
             centered_uv = centered * 1e6
             rms_uv = float(np.sqrt(np.mean(centered_uv * centered_uv)))
+            filtered_center = filtered[channel] - np.median(filtered[channel])
+            filtered_rms_uv = float(np.sqrt(np.mean((filtered_center * 1e6) ** 2)))
             span_uv = float(
                 np.percentile(centered_uv, 99) - np.percentile(centered_uv, 1)
             )
@@ -2610,7 +3349,7 @@ class WearCheckPlot(QWidget):
             spectrum_db = 10.0 * np.log10(
                 np.maximum(spectrum_uv, np.finfo(np.float64).tiny)
             )
-            self.channel_stats.append((rms_uv, span_uv, peak_to_peak_uv))
+            self.channel_stats.append((filtered_rms_uv, rms_uv, span_uv, peak_to_peak_uv))
             self.spectra_db.append((bins, spectrum_db))
             filtered_channel = filtered[channel]
             filtered_centered = filtered_channel - np.median(filtered_channel)
@@ -2751,12 +3490,13 @@ class WearCheckPlot(QWidget):
             y_bottom = y_top + row_height - 2
             y_mid = (y_top + y_bottom) / 2.0
             painter.setPen(QColor("#D4DCE6"))
-            rms_uv, span_uv, peak_to_peak_uv = self.channel_stats[channel]
+            filtered_rms_uv, rms_uv, span_uv, peak_to_peak_uv = self.channel_stats[channel]
             painter.drawText(
                 QRectF(10, y_top, margin_left - 15, row_height),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                "CH{} {}\nRMS {:.1f} µV\nP99-P1 {:.1f}\nP2P {:.1f}".format(
-                    channel + 1, labels[channel], rms_uv, span_uv, peak_to_peak_uv
+                "CH{} {}\n滤RMS {:.1f}\n原RMS {:.1f}\nP99-P1 {:.1f}\nP2P {:.1f}".format(
+                    channel + 1, labels[channel], filtered_rms_uv, rms_uv,
+                    span_uv, peak_to_peak_uv
                 ),
             )
             painter.setPen(QPen(grid_color, 1))
@@ -2946,7 +3686,7 @@ class WearCheckWindow(QDialog):
     def _update_target_headers(self):
         frequencies = self.app_window.target_frequencies()
         labels = self.app_window.target_labels()
-        headers = ["通道", "RMS (µV)", "P99-P1 (µV)", "P2P (µV)"]
+        headers = ["通道", "滤波RMS (µV)", "原始RMS (µV)", "P99-P1 (µV)", "P2P (µV)"]
         headers.extend("{} {:.3f} Hz SNR".format(label, frequency)
                        for label, frequency in zip(labels, frequencies))
         signature = tuple(headers)
@@ -3069,11 +3809,13 @@ class WearCheckWindow(QDialog):
         for channel in range(CHANNEL_COUNT):
             centered_uv = (raw[channel] - np.median(raw[channel])) * 1e6
             rms = float(np.sqrt(np.mean(centered_uv ** 2)))
+            filtered_uv = (filtered[channel] - np.median(filtered[channel])) * 1e6
+            filtered_rms = float(np.sqrt(np.mean(filtered_uv ** 2)))
             span = float(np.percentile(centered_uv, 99) - np.percentile(centered_uv, 1))
             peak_to_peak = float(np.max(centered_uv) - np.min(centered_uv))
             values = ["CH{} {}".format(channel + 1, CHANNEL_NAMES[channel]),
-                      "{:.1f}".format(rms), "{:.1f}".format(span),
-                      "{:.1f}".format(peak_to_peak)]
+                      "{:.1f}".format(filtered_rms), "{:.1f}".format(rms),
+                      "{:.1f}".format(span), "{:.1f}".format(peak_to_peak)]
             for frequency in frequencies:
                 snr = self._target_snr_db(
                     filtered[channel], self.app_window.orgFs, frequency,
@@ -3294,6 +4036,23 @@ class ResponseMonitorWidget(QWidget):
         painter.end()
 
 
+def _place_control_window(window):
+    """把控制台窗口摆到主屏左上角。
+
+    双屏 + 不同缩放时，窗口默认坐标可能被 Windows 虚拟化到主屏外
+    （表现为任务栏里有、点它却不出现），所以显式放回来。
+    """
+    screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return
+    area = screen.availableGeometry()
+    width = max(640, min(1200, area.width() - 40))
+    height = max(480, min(860, area.height() - 40))
+    window.resize(width, height)
+    window.move(area.x() + 20, area.y() + 20)
+    window.raise_()
+
+
 def main(argv=None, with_monitor=False):
     parser = argparse.ArgumentParser(description="YuEEG 钢琴块 SSVEP 闪烁与识别")
     parser.add_argument("--port", default=None, help="串口号；留空时在界面下拉框选择")
@@ -3305,13 +4064,20 @@ def main(argv=None, with_monitor=False):
                         help="启动钢琴块 Beta 连续识别模式")
     parser.add_argument("--piano-single-target-random", action="store_true",
                         help="启动七频率随机单目标采集模式")
+    parser.add_argument("--piano-calibrate", action="store_true",
+                        help="启动频率校准模式（7 键同时呈现，逐槽位试选后整体验收）")
+    parser.add_argument("--resume-acquisition", action="store_true",
+                        help="（内部用）校准完成后重启进采集，套用最近一次校准结果")
+    parser.add_argument("--skip-calibration", action="store_true",
+                        help="（内部用）跳过校准直接采集，使用配置文件频率")
     parser.add_argument("--paradigm", choices=("block", "ring", "circles"),
                         default=STIMULUS_PARADIGM,
                         help="视觉刺激范式：block 方块，ring 牛顿环，circles 圆形加八点（默认：%(default)s）")
     args = parser.parse_args(argv)
     monitor_enabled = with_monitor or args.with_monitor
     selected_piano_modes = sum((args.piano, args.piano_beta,
-                                args.piano_single_target_random))
+                                args.piano_single_target_random,
+                                args.piano_calibrate))
     if selected_piano_modes > 1:
         parser.error("钢琴模式参数只能选择一个")
     if selected_piano_modes and monitor_enabled:
@@ -3321,20 +4087,46 @@ def main(argv=None, with_monitor=False):
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv[:1] + (argv or []))
     piano_enabled = (args.piano or args.piano_beta or
-                     args.piano_single_target_random or not monitor_enabled)
+                     args.piano_single_target_random or
+                     args.piano_calibrate or not monitor_enabled)
     piano_beta_enabled = args.piano_beta
 
-    window = (PianoSingleTargetRandomSSVEPApp() if args.piano_single_target_random else
-              PianoBetaSSVEPApp() if piano_beta_enabled else
-              PianoSSVEPApp() if piano_enabled else
-              SSVEPMonitorApp() if monitor_enabled else SSVEPApp())
+    # --piano（以及不带模式参数的默认启动）走"先校准、再采集"的同一进程流程；
+    # Beta/单目标/单独校准/监视器不变。
+    no_explicit_mode = not any((args.piano, piano_beta_enabled,
+                                args.piano_single_target_random,
+                                args.piano_calibrate))
+    restart_to_acquisition = bool(args.resume_acquisition or args.skip_calibration)
+    piano_flow_enabled = (
+        (args.piano or (no_explicit_mode and not monitor_enabled)) and
+        not restart_to_acquisition and
+        not piano_beta_enabled and
+        not args.piano_single_target_random and
+        not args.piano_calibrate)
+    if piano_flow_enabled:
+        window = PianoCalibrationSSVEPApp()
+        window.flow_mode = True
+    else:
+        window = (PianoSSVEPApp() if restart_to_acquisition else
+                  PianoCalibrationSSVEPApp() if args.piano_calibrate else
+                  PianoSingleTargetRandomSSVEPApp() if args.piano_single_target_random else
+                  PianoBetaSSVEPApp() if piano_beta_enabled else
+                  PianoSSVEPApp() if piano_enabled else
+                  SSVEPMonitorApp() if monitor_enabled else SSVEPApp())
     window.paradigm = args.paradigm
+    window._launch_port = args.port
+    window._mode_name = ("calibrate" if (args.piano_calibrate or piano_flow_enabled) else
+                         "single" if args.piano_single_target_random else
+                         "beta" if piano_beta_enabled else "acquire")
     window.initPara(serial_port=args.port, channel=[1, 2, 3, 5, 6, 7])
     initUI(window, with_monitor=monitor_enabled)
     if monitor_enabled:
         window.setup_response_monitor()
     window.initEvent()
+    if args.resume_acquisition:
+        window._apply_latest_calibration()
     window.show()
+    _place_control_window(window)
     return app.exec_()
 
 

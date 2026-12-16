@@ -1,0 +1,109 @@
+{
+  "session_id": "calib_20261211_140217",
+  "fixed_hz": [
+    9.412,
+    8.889,
+    10.667,
+    8.0,
+    11.429,
+    11.852,
+    12.8
+  ],
+  "frequencies_hz": [
+    9.412,
+    8.889,
+    10.667,
+    8.0,
+    11.429,
+    11.852,
+    12.8
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 7,
+  "stim_latency_seconds": 0.5,
+  "rejected": [],
+  "trials": 29,
+  "accept_results": [
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.7780228714663319
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.478758267490159
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.3883094800833
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.7099969894195391
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.47475308977332814
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.15612855495679057
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.3436395944625422
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.2898132308784924
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.6635658632607241
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.404235118352255
+    },
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.62514338532117
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.7207328674233118
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.07588939875164263
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.11225404758057761
+    }
+  ],
+  "reason": "accepted",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261211_140217\\piano_block_1.npz"
+}

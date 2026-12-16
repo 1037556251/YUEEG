@@ -292,9 +292,11 @@ class SSVEP_Piano:
     def __init__(self, integrated=False, hosted=False, beta_mode=False,
                  on_targets_changed=None, can_import_score=None,
                  paradigm=STIMULUS_PARADIGM, comparison_mode=False,
-                 single_target_mode=False, target_frequencies_hz=None):
+                 single_target_mode=False, target_frequencies_hz=None,
+                 on_recheck=None):
         self.integrated = bool(integrated)
         self.hosted = bool(hosted)
+        self.on_recheck = on_recheck
         self.beta_mode = bool(beta_mode)
         self.comparison_mode = bool(comparison_mode)
         self.single_target_mode = bool(single_target_mode)
@@ -311,7 +313,13 @@ class SSVEP_Piano:
         self.single_target_round = 1
         self.single_target_completed_indices = set()
         self.active_target_index = None
+        self.target_phases_rad = None
         self.comparison_target_index = 0 if self.comparison_mode else None
+        # 校准模式在曲谱区上方显示的两行文字：当前指向 + 上一次判定结果。
+        self.calibration_status_text = None
+        self.calibration_result_text = None
+        self.calibration_result_ok = None
+        self._frequency_override = None
         self.on_targets_changed = on_targets_changed
         self.can_import_score = can_import_score
         self.paradigm = paradigm if paradigm in ("block", "ring", "circles") else "block"
@@ -333,7 +341,7 @@ class SSVEP_Piano:
         pygame.mixer.pre_init(AUDIO_SAMPLE_RATE, -16, 2, 512)
         pygame.init()
         if self.integrated:
-            # 嵌入现有 PyQt 界面时使用离屏画布，不再创建第二个窗口。
+            # 嵌入 PyQt 界面时使用离屏画布；hosted 模式仍保留独立钢琴窗口。
             self.screen = pygame.Surface((960, 540))
         else:
             pygame.display.set_caption("SSVEP 钢琴键盘")
@@ -625,9 +633,31 @@ class SSVEP_Piano:
 
     @property
     def target_frequencies(self):
+        if self._frequency_override is not None:
+            return list(self._frequency_override[:len(self.target_roots)])
         if self.single_target_mode:
             return list(self._target_frequency_override)
         return list(TARGET_FREQUENCIES_HZ[:len(self.target_roots)])
+
+    def set_target_frequencies(self, frequencies_hz):
+        """整体替换七个白键的目标频率（频率校准结果用）。
+
+        与 ``PIANO_TARGET_DISPLAY_ORDER`` 无关：这里的第 i 个值对应屏幕上
+        第 i 个键，校准模式与采集模式的槽位顺序都是屏幕顺序。
+        """
+        if frequencies_hz is None:
+            self._frequency_override = None
+            self._notify_targets_changed()
+            return
+        values = [float(value) for value in frequencies_hz]
+        if len(values) != len(NOTE_NAMES):
+            raise ValueError("目标频率必须是 7 个")
+        if any(not math.isfinite(value) or value <= 0 for value in values):
+            raise ValueError("目标频率必须是有限正数")
+        if len(set(round(value, 6) for value in values)) != len(values):
+            raise ValueError("目标频率不能重复")
+        self._frequency_override = tuple(values)
+        self._notify_targets_changed()
 
     def _target_index_for_pitch(self, pitch_class):
         try:
@@ -643,10 +673,14 @@ class SSVEP_Piano:
             )
 
     def _setup_stimulus_backend(self):
+        frequencies = self.target_frequencies
+        phases = self.target_phases_rad
+        if phases is None or len(phases) != len(frequencies):
+            phases = tuple(index * 0.5 * math.pi
+                           for index in range(len(frequencies)))
         targets = [
-            {"id": index, "frequency": frequency,
-             "phase": index * 0.5 * math.pi}
-            for index, frequency in enumerate(self.target_frequencies)
+            {"id": index, "frequency": frequency, "phase": float(phases[index])}
+            for index, frequency in enumerate(frequencies)
         ]
         if self.paradigm == "ring":
             backend = NewtonRingBackend(
@@ -671,6 +705,17 @@ class SSVEP_Piano:
         if paradigm not in ("block", "ring", "circles"):
             raise ValueError("刺激范式必须是 block、ring 或 circles")
         self.paradigm = paradigm
+        self._setup_stimulus_backend()
+
+    def set_target_phases(self, phases_rad):
+        """设置每个目标的刺激初相（弧度）；None 表示回到旧的交替初相。"""
+        if phases_rad is None:
+            self.target_phases_rad = None
+            return
+        values = tuple(float(value) for value in phases_rad)
+        if len(values) != len(self.target_frequencies):
+            raise ValueError("初相数量必须与目标频率数量一致")
+        self.target_phases_rad = values
         self._setup_stimulus_backend()
 
     def set_comparison_mode(self, enabled):
@@ -782,6 +827,9 @@ class SSVEP_Piano:
                 self._toggle_melody()
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_p:
                 self._start_auto_play()
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_r:
+                if self.on_recheck is not None and (self.integrated or self.hosted):
+                    self.on_recheck()
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
                 if not (self.integrated or self.hosted):
                     self._start_stimulation()
@@ -868,10 +916,12 @@ class SSVEP_Piano:
         self.active_target_index = active_target_index
         self.stimulation_start_ticks = pygame.time.get_ticks()
         self.stimulus_frame_index = 0
+        phases = self.target_phases_rad or [0.0] * len(self.target_frequencies)
         for index, frequency in enumerate(self.target_frequencies):
             if active_target_index is None or index == active_target_index:
                 self.stimulus_backend.start(
-                    index, frequency, index * 0.5 * math.pi,
+                    index, frequency,
+                    phases[index] if index < len(phases) else index * 0.5 * math.pi,
                     float("inf"),
                 )
 
@@ -1294,6 +1344,22 @@ class SSVEP_Piano:
         button_text = self.score_hint_font.render("导入曲谱", True, SCORE_TEXT_COLOR)
         self.screen.blit(button_text, button_text.get_rect(center=self.import_button.center))
 
+        if getattr(self, "calibration_status_text", None):
+            status = self.score_hint_font.render(
+                self.calibration_status_text, True, SCORE_TEXT_COLOR)
+            self.screen.blit(
+                status,
+                status.get_rect(center=(self.width // 2, int(score_bottom * 0.22))))
+            if getattr(self, "calibration_result_text", None):
+                color = (SCORE_CORRECT_COLOR if self.calibration_result_ok
+                         else SCORE_WRONG_COLOR)
+                result = self.score_hint_font.render(
+                    self.calibration_result_text, True, color)
+                self.screen.blit(
+                    result,
+                    result.get_rect(center=(self.width // 2,
+                                            int(score_bottom * 0.34))))
+            return
         if self.single_target_mode:
             target_index = min(max(int(self.single_target_index), 0), 6)
             status_text = "七频率同时闪烁；本试次评估目标 {} · {:.3g} Hz。第 {} 轮".format(

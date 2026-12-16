@@ -58,11 +58,13 @@ class FlickerBlockBackend(StimulusBackend):
         frequency = config["frequency"]
         phase = config["phase"]
         if self.square_wave:
+            # 相位按周计时移：phase 是该目标正弦基本分量的初相（弧度）。
+            offset_seconds = phase / (2 * math.pi * frequency)
             if self.square_wave_modulo:
-                cycles = (elapsed_seconds * frequency) % 1.0
+                cycles = ((elapsed_seconds + offset_seconds) * frequency) % 1.0
                 return 255 if cycles < 0.5 else 0
             half_period = 0.5 / frequency
-            cycles = int(elapsed_seconds / half_period)
+            cycles = int((elapsed_seconds + offset_seconds) / half_period)
             return 255 if cycles % 2 == 0 else 0
         value = 1 + math.sin(2 * math.pi * frequency * elapsed_seconds + phase)
         return int(255 * value * 0.5)

@@ -1,0 +1,110 @@
+{
+  "session_id": "calib_20261216_104619",
+  "fixed_hz": [
+    9.412,
+    8.649,
+    10.667,
+    8.0,
+    11.429,
+    7.273,
+    6.667
+  ],
+  "frequencies_hz": [
+    9.412,
+    8.649,
+    10.667,
+    8.0,
+    11.429,
+    7.273,
+    6.667
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 7,
+  "min_gap_hz": 0.6059999999999999,
+  "stim_latency_seconds": 0.5,
+  "rejected": [],
+  "trials": 35,
+  "accept_results": [
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.2695284576812632
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.12765265959696298
+    },
+    {
+      "slot": 2,
+      "hit": false,
+      "margin": 0.2064595322941925
+    },
+    {
+      "slot": 1,
+      "hit": true,
+      "margin": 0.065797568837001
+    },
+    {
+      "slot": 2,
+      "hit": true,
+      "margin": 0.23136343739626203
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.06929103950859344
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.25318939317010314
+    },
+    {
+      "slot": 4,
+      "hit": true,
+      "margin": 0.2482205018011529
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.41730841524598483
+    },
+    {
+      "slot": 6,
+      "hit": true,
+      "margin": 0.47619123214653464
+    },
+    {
+      "slot": 5,
+      "hit": true,
+      "margin": 0.4288004275677597
+    },
+    {
+      "slot": 3,
+      "hit": true,
+      "margin": 0.07807480414349677
+    },
+    {
+      "slot": 0,
+      "hit": true,
+      "margin": 0.10437971844185412
+    },
+    {
+      "slot": 4,
+      "hit": false,
+      "margin": 0.012433422398386351
+    }
+  ],
+  "reason": "accepted",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261216_104619\\piano_block_1.npz"
+}
