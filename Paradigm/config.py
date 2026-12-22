@@ -22,12 +22,12 @@ PIANO_DISPLAY_REFRESH_RATE_HZ = SSVEP_DISPLAY_REFRESH_RATE_HZ  # 刺激循环帧
 PIANO_MELODY_ENABLED = True  # True 默认播放旋律，False 默认静音；界面开关可单独控制。
 PIANO_ACCOMPANIMENT_GAIN = 1  # 分解和弦采样增益；调低伴奏更轻，调高伴奏更突出。
 PIANO_MELODY_GAIN = 2  # 旋律采样增益；调高旋律更响，过大可能导致音频削波失真。
-PIANO_BETA_WINDOW_SECONDS = 1.0  # Beta 与钢琴累计识别的最短有效 EEG 窗长；起始跳过段另计。
-PIANO_BETA_START_DELAY_SECONDS = 0.5  # 每个 Beta 分类周期从刺激起点跳过的时长。
-PIANO_BETA_UPDATE_INTERVAL_SECONDS = 0.25  # Beta 与钢琴累计识别的分类检查间隔秒。
+PIANO_BETA_WINDOW_SECONDS = 1.0  # 正常模式与钢琴累计识别的最短有效 EEG 窗长；起始跳过段另计。
+PIANO_BETA_START_DELAY_SECONDS = 0.5  # 每个 正常模式分类周期从刺激起点跳过的时长。
+PIANO_BETA_UPDATE_INTERVAL_SECONDS = 0.25  # 正常模式与钢琴累计识别的分类检查间隔秒。
 PIANO_BETA_CONFIRMATIONS = 4  # 连续相同分类次数，达到后才将和弦送入延迟播放队列。
-PIANO_BETA_REFRACTORY_SECONDS = 0.5  # Beta 模式确认后的最短再次触发间隔秒。
-PIANO_BETA_AUDIO_DELAY_SECONDS = 0.5 # Beta 模式稳定识别后到音频触发的固定延迟秒数。
+PIANO_BETA_REFRACTORY_SECONDS = 0.5  # 正常模式模式确认后的最短再次触发间隔秒。
+PIANO_BETA_AUDIO_DELAY_SECONDS = 0.5 # 正常模式模式稳定识别后到音频触发的固定延迟秒数。
 
 # ==================== 钢琴采集与离线分析 ====================
 PIANO_COMPARE_WINDOW_SECONDS = 1.0  # 对比采集模式在线 FBCCA 窗口秒数。
@@ -60,7 +60,7 @@ PIANO_USE_JFPM_DECODER = False  # 启动时的默认值；运行期跟着下拉�
 # ==================== 刺激范式外观 ====================
 STIMULUS_PARADIGM = "block"  # 默认使用方块闪烁；可通过 --paradigm 切换为牛顿环或圆形刺激。
 PIANO_BLOCK_STIMULUS_SIZE_SCALE = 0.8  # 钢琴界面方块刺激当前宽高缩放比例；0.70 表示各缩小 30%。
-PIANO_CIRCLES_STIMULUS_SIZE_SCALE = 1.30  # 圆形加八点整体缩放比；1920x1080 下外接直径 158px、发光面积约为 1.0 档的 1.73 倍，再大会被黑键盖住（键中心到黑键边缘仅 79.5px）。
+PIANO_CIRCLES_STIMULUS_SIZE_SCALE = 1.50  # 圆形加八点整体缩放比；1920x1080 下外接直径 158px、发光面积约为 1.0 档的 1.73 倍，再大会被黑键盖住（键中心到黑键边缘仅 79.5px）。
 NEWTON_RING_RM = 5.3  # 牛顿环有效径向范围；边界外使用中灰。
 NEWTON_RING_GRID_STEP = 0.01  # 牛顿环参考网格步长；图像按显示区域尺寸采样。
 NEWTON_RING_C = 6.0  # 空间相位系数；灰度对比度由下方独立参数控制。

@@ -633,7 +633,7 @@ class SSVEPApp(QWidget):
         from PyQt5.QtCore import QProcess
 
         labels = {"acquire": "七键采集", "calibrate": "频率校准",
-                  "single": "单目标随机", "beta": "Beta 连续"}
+                  "single": "单目标随机", "beta": "正常模式"}
         answer = QMessageBox.question(
             self, "切换模式",
             "切换到「{}」会重启程序（串口自动重连），确定吗？".format(
@@ -2218,9 +2218,12 @@ class PianoSSVEPApp(SSVEPApp):
         self._beta_latched_target = None
         self._beta_last_trigger_time = 0.0
         self._beta_cycle_start_index = None
-        self._beta_window_end_index = None
-        self._beta_next_window_seconds = PIANO_BETA_WINDOW_SECONDS
-        self._beta_cycle_reset_pending = False
+        self._beta_window_index = 0
+        self._beta_window_seconds = PIANO_BETA_WINDOW_SECONDS
+        self._beta_prediction_streak_index = None
+        self._beta_prediction_streak_count = 0
+        self._beta_locked_index = None
+        self._beta_last_prediction_index = None
         self._piano_window_start_index = None
         self._piano_prediction_streak_index = None
         self._piano_prediction_streak_count = 0
@@ -2377,7 +2380,7 @@ class PianoSSVEPApp(SSVEPApp):
                 hasattr(self, "piano") and not self.piano.score_loaded):
             QMessageBox.information(
                 self, "请先导入曲谱",
-                "Beta 模式需要导入曲谱，用于判断识别和弦是否正确。",
+                "正常模式需要导入曲谱，用于判断识别和弦是否正确。",
             )
             return
         super()._on_start_clicked()
@@ -2401,7 +2404,7 @@ class PianoSSVEPApp(SSVEPApp):
             from piano_ssvep import SSVEP_Piano
             self.piano = SSVEP_Piano(
                 hosted=True, beta_mode=self.beta_mode,
-                # 采集模式（非 Beta）固定 7 个白键目标；Beta 仍按曲谱根音
+                # 采集模式（非正常模式）固定 7 个白键目标；正常模式仍按曲谱根音
                 comparison_mode=(
                     self.piano_compare_mode
                     or (not self.beta_mode and not self.piano_single_target_mode)
@@ -2506,14 +2509,13 @@ class PianoSSVEPApp(SSVEPApp):
             self._beta_latched_target = None
             self._beta_last_trigger_time = 0.0
             self._beta_cycle_start_index = None
-            self._beta_window_end_index = None
-            self._beta_next_window_seconds = PIANO_BETA_WINDOW_SECONDS
-            self._beta_cycle_reset_pending = False
+            self._reset_beta_decision()
             self._beta_timer.start()
             self.labelScore.setText(
-                "Beta 连续识别：跳过 {:.1f}s，累计窗从 {:.1f}s 开始".format(
-                    PIANO_BETA_START_DELAY_SECONDS,
-                    PIANO_BETA_WINDOW_SECONDS,
+                "正常模式：跳过 {:.1f}s，窗 1.0–3.0s 共 {} 个，连续 {} 次同判锁定".format(
+                    PIANO_COMPARE_LATENCY_SECONDS,
+                    len(PIANO_COMPARE_TIME_WINDOWS_SECONDS),
+                    PIANO_COMPARE_CONFIRMATIONS,
                 )
             )
         elif not self.piano_compare_mode and not self.piano_single_target_mode:
@@ -2551,16 +2553,16 @@ class PianoSSVEPApp(SSVEPApp):
         if hasattr(self, "piano"):
             self.piano.beta_mode = self.beta_mode
         self.setWindowTitle(
-            "YuEEG · 钢琴块 Beta（连续识别）" if self.beta_mode
+            "YuEEG · 钢琴块 正常模式（连续识别）" if self.beta_mode
             else "YuEEG · 钢琴块 SSVEP（曲谱根音）"
         )
         if hasattr(self, "_piano_title_label"):
             self._piano_title_label.setText(
-                "钢琴块 Beta 实验控制台" if self.beta_mode else "钢琴块实验控制台"
+                "钢琴块 正常模式实验控制台" if self.beta_mode else "钢琴块实验控制台"
             )
         if hasattr(self, "_piano_help_label"):
             self._piano_help_label.setText(
-                "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
+                "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；正常模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
                 "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
                 if self.beta_mode else
                 "钢琴键盘与曲谱在独立窗口中显示。请在钢琴窗口导入曲谱；\n"
@@ -2569,14 +2571,15 @@ class PianoSSVEPApp(SSVEPApp):
         self._beta_candidate = None
         self._beta_candidate_count = 0
         self._beta_latched_target = None
+        self._reset_beta_decision()
         if hasattr(self, "labelScore"):
             self.labelScore.setText(
-                "Beta 已开启：启动后连续识别" if self.beta_mode else "标准单轮识别模式"
+                "正常模式已开启：启动后连续识别" if self.beta_mode else "标准单轮识别模式"
             )
         if hasattr(self, "buttonBetaMode"):
             self.buttonBetaMode.setChecked(self.beta_mode)
             self.buttonBetaMode.setText(
-                "Beta 模式：已开启" if self.beta_mode else "启用 Beta 模式"
+                "正常模式：已开启" if self.beta_mode else "启用正常模式"
             )
 
     def _set_single_target_mode(self, enabled):
@@ -2619,19 +2622,19 @@ class PianoSSVEPApp(SSVEPApp):
         self.buttonBetaMode.setEnabled(not enabled and not self.piano_compare_mode)
         self.setWindowTitle(
             "YuEEG · 钢琴块随机单目标采集" if enabled else
-            "YuEEG · 钢琴块 Beta（连续识别）" if self.beta_mode else
+            "YuEEG · 钢琴块 正常模式（连续识别）" if self.beta_mode else
             "YuEEG · 钢琴块 SSVEP（曲谱根音）"
         )
         self._piano_title_label.setText(
             "钢琴块随机单目标采集控制台" if enabled else
-            "钢琴块 Beta 实验控制台" if self.beta_mode else "钢琴块实验控制台"
+            "钢琴块 正常模式实验控制台" if self.beta_mode else "钢琴块实验控制台"
         )
         self._piano_help_label.setText(
             "七个目标频率同时闪烁；随机指定本试次评估目标，每个目标采集 {} 次；"
             "首次三连作为结果，观察结束仍无三连时使用最后一个窗口。按空格开始试次。".format(
                 PIANO_SINGLE_TARGET_REPETITIONS
             ) if enabled else
-            "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。"
+            "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；正常模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。"
             if self.beta_mode else
             "钢琴键盘与曲谱在独立窗口中显示。请在钢琴窗口导入曲谱；本窗口用于串口连接和查看识别结果。"
         )
@@ -2709,6 +2712,7 @@ class PianoSSVEPApp(SSVEPApp):
                 if (not self.piano_compare_mode and
                         not self.piano_single_target_mode):
                     self._beta_cycle_start_index = self._trial_start_index
+                    self._reset_beta_decision()
         now_ns = time.perf_counter_ns()
         if self._last_frame_time_ns is not None:
             self._frame_intervals.append(
@@ -2719,6 +2723,75 @@ class PianoSSVEPApp(SSVEPApp):
         elapsed = (time.perf_counter_ns() - self._blink_started_ns) / 1e9
         for index in range(min(len(self.key_fre[0]), len(self.buttons))):
             self.buttons[index].changeColor(self.calculate_color(elapsed, index))
+
+    def _piano_decoder_params(self):
+        """钢琴各在线模式共用的解码参数，避免 正常模式与采集各走一套设置。"""
+        decode_jfpm = bool(getattr(self, "piano_decode_jfpm", False))
+        return {
+            "decoder_mode": "jfpm" if decode_jfpm else "fbcca",
+            "num_harms": (PIANO_JFPM_NUM_HARMONICS if decode_jfpm
+                          else PIANO_SSVEP_NUM_HARMONICS),
+            "num_fbs": PIANO_SSVEP_NUM_FILTERBANKS,
+            "phases_rad": ([phase * math.pi for phase in self.key_phr[0]]
+                           if decode_jfpm and getattr(self, "key_phr", None)
+                           else None),
+            "latency_seconds": PIANO_JFPM_LATENCY_SECONDS,
+        }
+
+    def _beta_time_windows(self):
+        """正常模式与采集共用同一套累计窗长（1.0–3.0 s，9 个）。"""
+        return tuple(float(value) for value in PIANO_COMPARE_TIME_WINDOWS_SECONDS)
+
+    def _reset_beta_decision(self):
+        """把一轮正常模式 的窗口与连续判决清回初始状态。"""
+        self._beta_window_index = 0
+        self._beta_window_seconds = PIANO_BETA_WINDOW_SECONDS
+        self._beta_window_end_index = None
+        self._beta_prediction_streak_index = None
+        self._beta_prediction_streak_count = 0
+        self._beta_locked_index = None
+        self._beta_last_prediction_index = None
+
+    def _reset_beta_cycle(self):
+        """一轮正常模式 结束：下一次从当前写指针重新起算。"""
+        if (self.serial_thread is not None and
+                self.serial_thread.isRunning()):
+            self._beta_cycle_start_index = self.serial_thread.get_write_index()
+        self._reset_beta_decision()
+
+    def _finalize_beta_cycle(self, selection, index=None):
+        """按采集口径给本轮正常模式 定案：连续确认值，或末窗兜底值。"""
+        if index is None:
+            index = self._beta_last_prediction_index
+        labels = self.target_labels()
+        if index is None or not 0 <= int(index) < len(labels):
+            self.labelScore.setText("正常模式本轮无有效判决，重新开始")
+            self._reset_beta_cycle()
+            return
+        index = int(index)
+        self._beta_locked_index = index
+        accepted = self.piano.submit_ssvep_result(index)
+        if accepted:
+            self.labelScore.setText(
+                "正常模式已确认 {} · {:.1f}s 后演奏（{}）".format(
+                    labels[index], PIANO_BETA_AUDIO_DELAY_SECONDS,
+                    "连续确认" if selection == "first_confirmed" else "末窗兜底",
+                )
+            )
+        else:
+            expected = (
+                self.piano.score_chords[self.piano.score_index]
+                if self.piano.score_index < len(self.piano.score_chords)
+                else "无待演奏和弦"
+            )
+            self.labelScore.setText(
+                "正常模式识别为 {}，当前应弹 {}；未演奏".format(labels[index], expected)
+            )
+        logging.info(
+            "正常模式判决：%s（%s）· 窗口 %.2f s",
+            labels[index], selection, self._beta_window_seconds,
+        )
+        self._reset_beta_cycle()
 
     def _process_beta_window(self):
         if self.piano_single_target_mode:
@@ -2735,12 +2808,16 @@ class PianoSSVEPApp(SSVEPApp):
             return
         if self._beta_cycle_start_index is None:
             return
+        windows = self._beta_time_windows()
+        if self._beta_window_index >= len(windows):
+            # 和采集一致：九窗判完仍没锁定时，用末窗预测兜底。
+            self._finalize_beta_cycle("last_window_fallback")
+            return
+        window_seconds = float(windows[self._beta_window_index])
         start_index = self._beta_cycle_start_index + int(round(
-            self.orgFs * PIANO_BETA_START_DELAY_SECONDS
+            self.orgFs * PIANO_COMPARE_LATENCY_SECONDS
         ))
-        window_samples = int(round(
-            self.orgFs * self._beta_next_window_seconds
-        ))
+        window_samples = int(round(self.orgFs * window_seconds))
         end_index = start_index + window_samples
         if self.serial_thread.get_write_index() < end_index:
             return
@@ -2749,25 +2826,20 @@ class PianoSSVEPApp(SSVEPApp):
                 start_index, window_samples
             )
             self._beta_window_end_index = end_index
+            self._beta_window_seconds = window_seconds
             worker = BlinkProcessingWorker(
                 eeg_data, self._channel, self.key_fre[0], self.orgFs,
-                use_svm=False,
-                decoder_mode=("jfpm" if PIANO_USE_JFPM_DECODER
-                              else self._decoder_mode),
-                num_harms=(PIANO_JFPM_NUM_HARMONICS if PIANO_USE_JFPM_DECODER
-                           else PIANO_SSVEP_NUM_HARMONICS),
-                num_fbs=PIANO_SSVEP_NUM_FILTERBANKS,
-                phases_rad=[phase * math.pi for phase in self.key_phr[0]],
-                latency_seconds=PIANO_JFPM_LATENCY_SECONDS,
+                use_svm=False, **self._piano_decoder_params()
             )
             self._processing_blink = True
             self._blink_worker = worker
             worker.result_ready.connect(self._on_blink_result)
             worker.finished.connect(self._on_blink_worker_finished)
             worker.start()
+            self._beta_window_index += 1
         except Exception as error:
-            logging.exception("Beta 滑窗识别失败")
-            self.labelScore.setText("Beta 识别错误：{}".format(error))
+            logging.exception("正常模式滑窗识别失败")
+            self.labelScore.setText("正常模式识别错误：{}".format(error))
 
     def _process_piano_window(self):
         """累计钢琴模式的 EEG 窗口，并在稳定判断或刺激结束时收敛结果。"""
@@ -2787,14 +2859,7 @@ class PianoSSVEPApp(SSVEPApp):
             )
             worker = BlinkProcessingWorker(
                 eeg_data, self._channel, self.key_fre[0], self.orgFs,
-                use_svm=False,
-                decoder_mode=("jfpm" if PIANO_USE_JFPM_DECODER
-                              else self._decoder_mode),
-                num_harms=(PIANO_JFPM_NUM_HARMONICS if PIANO_USE_JFPM_DECODER
-                           else PIANO_SSVEP_NUM_HARMONICS),
-                num_fbs=PIANO_SSVEP_NUM_FILTERBANKS,
-                phases_rad=[phase * math.pi for phase in self.key_phr[0]],
-                latency_seconds=PIANO_JFPM_LATENCY_SECONDS,
+                use_svm=False, **self._piano_decoder_params()
             )
             self._processing_blink = True
             self._blink_worker = worker
@@ -2914,60 +2979,25 @@ class PianoSSVEPApp(SSVEPApp):
                     )
                 )
             return accepted
-        now = time.monotonic()
-        if index == self._beta_candidate:
-            self._beta_candidate_count += 1
+        if self._beta_locked_index is not None:
+            return
+        if index == self._beta_prediction_streak_index:
+            self._beta_prediction_streak_count += 1
         else:
-            self._beta_candidate = index
-            self._beta_candidate_count = 1
-            if index != self._beta_latched_target:
-                self._beta_latched_target = None
-
-        if self._beta_candidate_count < PIANO_BETA_CONFIRMATIONS:
+            self._beta_prediction_streak_index = int(index)
+            self._beta_prediction_streak_count = 1
+        self._beta_last_prediction_index = int(index)
+        if self._beta_prediction_streak_count < PIANO_COMPARE_CONFIRMATIONS:
             self.labelScore.setText(
-                "Beta 候选 {}：稳定确认 {}/{}".format(
-                    self.target_labels()[index], self._beta_candidate_count,
-                    PIANO_BETA_CONFIRMATIONS,
+                "正常模式候选 {}：稳定确认 {}/{} · 窗口 {:.2f}s".format(
+                    self.target_labels()[index],
+                    self._beta_prediction_streak_count,
+                    PIANO_COMPARE_CONFIRMATIONS,
+                    self._beta_window_seconds,
                 )
             )
             return
-        if self._beta_latched_target == index:
-            return
-        if now - self._beta_last_trigger_time < PIANO_BETA_REFRACTORY_SECONDS:
-            return
-
-        self._beta_latched_target = index
-        self._beta_last_trigger_time = now
-        accepted = self.piano.submit_ssvep_result(index)
-        if self._beta_window_end_index is not None:
-            self._beta_cycle_start_index = (
-                self.serial_thread.get_write_index()
-                if self.serial_thread is not None and
-                self.serial_thread.isRunning()
-                else self._beta_window_end_index
-            )
-            self._beta_next_window_seconds = PIANO_BETA_WINDOW_SECONDS
-            self._beta_cycle_reset_pending = True
-            self._beta_candidate = None
-            self._beta_candidate_count = 0
-            self._beta_latched_target = None
-        if accepted:
-            self.labelScore.setText(
-                "Beta 已确认 {} · {:.1f}s 后演奏".format(
-                    self.target_labels()[index], PIANO_BETA_AUDIO_DELAY_SECONDS
-                )
-            )
-        else:
-            expected = (
-                self.piano.score_chords[self.piano.score_index]
-                if self.piano.score_index < len(self.piano.score_chords)
-                else "无待演奏和弦"
-            )
-            self.labelScore.setText(
-                "Beta 识别为 {}，当前应弹 {}；未演奏".format(
-                    self.target_labels()[index], expected
-                )
-            )
+        self._finalize_beta_cycle("first_confirmed", int(index))
 
     def _finish_blink_processing(self):
         if self.piano_compare_mode or self.piano_single_target_mode:
@@ -3006,7 +3036,7 @@ class PianoSSVEPApp(SSVEPApp):
         self.buttonAbove.setEnabled(False)
         self.buttonMode.setEnabled(False)
         self.buttonBetaMode.setEnabled(False)
-        self.buttonAbove.setText("Beta 连续识别中…")
+        self.buttonAbove.setText("正常模式识别中…")
 
     def _on_blink_worker_finished(self):
         if self.piano_mode and not self.beta_mode and not (
@@ -3020,14 +3050,6 @@ class PianoSSVEPApp(SSVEPApp):
                 worker.deleteLater()
             return
         super()._on_blink_worker_finished()
-        if (self.beta_mode and not self.piano_compare_mode and
-                not self.piano_single_target_mode):
-            if self._beta_cycle_reset_pending:
-                self._beta_cycle_reset_pending = False
-            else:
-                self._beta_next_window_seconds += (
-                    PIANO_BETA_UPDATE_INTERVAL_SECONDS
-                )
         if self.piano_single_target_mode:
             self._single_target_controller.after_worker()
         elif self.piano_compare_mode:
@@ -3048,7 +3070,7 @@ class PianoSSVEPApp(SSVEPApp):
 
 
 class PianoBetaSSVEPApp(PianoSSVEPApp):
-    """命令行直启 Beta；图形界面从钢琴块窗口中的开关切换。"""
+    """命令行直启正常模式；图形界面从钢琴块窗口中的开关切换。"""
 
     beta_mode = True
 
@@ -4069,7 +4091,7 @@ def main(argv=None, with_monitor=False):
     parser.add_argument("--piano", action="store_true",
                         help="启动根据曲谱根音动态设置目标的钢琴块模式")
     parser.add_argument("--piano-beta", action="store_true",
-                        help="启动钢琴块 Beta 连续识别模式")
+                        help="启动钢琴块 正常模式连续识别模式")
     parser.add_argument("--piano-single-target-random", action="store_true",
                         help="启动七频率随机单目标采集模式")
     parser.add_argument("--piano-calibrate", action="store_true",
@@ -4100,7 +4122,7 @@ def main(argv=None, with_monitor=False):
     piano_beta_enabled = args.piano_beta
 
     # --piano（以及不带模式参数的默认启动）走"先校准、再采集"的同一进程流程；
-    # Beta/单目标/单独校准/监视器不变。
+    # 正常模式/单目标/单独校准/监视器不变。
     no_explicit_mode = not any((args.piano, piano_beta_enabled,
                                 args.piano_single_target_random,
                                 args.piano_calibrate))

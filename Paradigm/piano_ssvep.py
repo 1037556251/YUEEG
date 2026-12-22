@@ -81,7 +81,7 @@ except ImportError:
     DEFAULT_MELODY_ENABLED = True  # 启动时是否默认播放曲谱旋律。
     ACCOMPANIMENT_GAIN = 0.45  # 伴奏音量倍率；增大后分解和弦更响。
     MELODY_GAIN = 1.40  # 旋律音量倍率；过大可能造成音频削波。
-    BETA_AUDIO_DELAY_SECONDS = 0.8  # Beta 模式确认识别后到播放音符的延迟，单位秒。
+    BETA_AUDIO_DELAY_SECONDS = 0.8  # 正常模式模式确认识别后到播放音符的延迟，单位秒。
 
 
 # --------------------------- 可调整的显示参数 ---------------------------
@@ -976,7 +976,7 @@ class SSVEP_Piano:
         duration_beats = self.score_beats / chord_count
         play_melody = chord_index == 0
         if self.beta_mode:
-            # 所有输入来源共用 Beta 延迟：确认和推进曲谱立即完成，只延后音频。
+            # 所有输入来源共用 正常模式延迟：确认和推进曲谱立即完成，只延后音频。
             self._judge_chord(chord_name)
             due_ms = pygame.time.get_ticks() + int(round(
                 BETA_AUDIO_DELAY_SECONDS * 1000.0
@@ -1293,7 +1293,7 @@ class SSVEP_Piano:
         elif self.comparison_mode:
             title_text += "  ·  三范式对比采集"
         elif self.beta_mode:
-            title_text += "  ·  Beta 延迟触发"
+            title_text += "  ·  正常模式延迟触发"
         title = self.score_title_font.render(title_text, True, SCORE_TEXT_COLOR)
         self.screen.blit(title, (24, 20))
 

@@ -78,7 +78,7 @@ def initUI(self, with_monitor=False):
     is_piano_single_target = bool(getattr(self, "piano_single_target_mode", False))
     self.setWindowTitle(
         "YuEEG · 钢琴块随机单目标采集" if is_piano_single_target else
-        "YuEEG · 钢琴块 Beta（连续识别）" if is_piano_beta else
+        "YuEEG · 钢琴块 正常模式（连续识别）" if is_piano_beta else
         "YuEEG · 钢琴块 SSVEP（曲谱根音）" if is_piano
         else "YuEEG · SSVEP 检测（{} 目标）".format(target_count)
     )
@@ -132,7 +132,7 @@ def initUI(self, with_monitor=False):
     self.comboMode.addItem("七键采集", "acquire")
     self.comboMode.addItem("频率校准", "calibrate")
     self.comboMode.addItem("单目标随机", "single")
-    self.comboMode.addItem("Beta 连续", "beta")
+    self.comboMode.addItem("正常模式", "beta")
     self.comboMode.setCurrentIndex(
         max(0, self.comboMode.findData(getattr(self, "_mode_name", "acquire")))
     )
@@ -267,14 +267,14 @@ def initUI(self, with_monitor=False):
         piano_info_layout.setSpacing(12)
         piano_title = QLabel(
             "钢琴块随机单目标采集控制台" if is_piano_single_target else
-            "钢琴块 Beta 实验控制台" if is_piano_beta else "钢琴块实验控制台"
+            "钢琴块 正常模式实验控制台" if is_piano_beta else "钢琴块实验控制台"
         )
         self._piano_title_label = piano_title
         piano_title.setStyleSheet("font-size: 24px; font-weight: bold;")
         piano_help = QLabel(
             "七个目标各随机采集 10 次；每按一次空格完成一个试次，不因识别错误重采。"
             if is_piano_single_target else
-            "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；Beta 模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
+            "钢琴键盘与曲谱在独立窗口中显示。请先导入曲谱；正常模式在稳定识别后延迟演奏，不匹配当前和弦时跳过。\n"
             "本窗口用于串口连接、阻抗观察和查看曲谱根音脑电识别结果。"
             if is_piano_beta else
             "钢琴键盘与曲谱在独立窗口中显示。请在钢琴窗口导入曲谱；\n"
@@ -284,7 +284,7 @@ def initUI(self, with_monitor=False):
         self._piano_help_label = piano_help
         piano_help.setStyleSheet("color: #C9D3E0; font-size: 16px;")
         self.buttonBetaMode = QPushButton(
-            "Beta 模式：已开启" if is_piano_beta else "启用 Beta 模式"
+            "正常模式：已开启" if is_piano_beta else "启用正常模式"
         )
         self.buttonBetaMode.setCheckable(True)
         self.buttonBetaMode.setChecked(is_piano_beta)
