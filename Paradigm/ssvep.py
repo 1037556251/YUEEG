@@ -120,6 +120,7 @@ from config import (
     LEADOFF_CURRENT_PEAK_A, LEADOFF_FREQUENCY_HZ,
     IMPEDANCE_ACTIVE_CHANNEL_INDICES,
     OCCIPITAL_CHANNELS,
+    FILTER_LOW_HZ, FILTER_HIGH_HZ, FIXED_Y_LIMIT_UV,
     EEG_WEAR_CHECK_WINDOW_SECONDS, EEG_WEAR_CHECK_UPDATE_INTERVAL_MS,
     EEG_WEAR_CHECK_SPECTRUM_MAX_HZ, EEG_WEAR_CHECK_SPECTRUM_TICK_INTERVAL_HZ,
     EEG_WEAR_CHECK_SNR_NEIGHBOR_BIN_OFFSETS,
@@ -3322,6 +3323,7 @@ class WearCheckPlot(QWidget):
             self.set_message("EEG 数据形状无效")
             return
         self.raw = raw
+        self.filtered = filtered
         self.sample_rate = float(sample_rate)
         self.frequencies = list(frequencies)
         self.impedance_frequency = impedance_frequency
@@ -3483,7 +3485,8 @@ class WearCheckPlot(QWidget):
         painter.setPen(QColor("#E6EAF0"))
         painter.drawText(QRectF(12, 151, self.width() - 24, 16),
                          Qt.AlignLeft | Qt.AlignVCenter,
-                         "逐通道：波形未滤波（µV）                         频谱未滤波（dB µV²/Hz；灰虚线=目标基频）")
+                         "逐通道：波形 {:.0f}–{:.0f} Hz 带通、固定 ±{:.0f} µV          频谱未滤波（dB µV²/Hz；灰虚线=目标基频）".format(
+                             FILTER_LOW_HZ, FILTER_HIGH_HZ, FIXED_Y_LIMIT_UV))
 
         for channel in range(CHANNEL_COUNT):
             y_top = top + channel * row_height
@@ -3512,12 +3515,13 @@ class WearCheckPlot(QWidget):
                 painter.drawLine(int(spec_x), int(y_top), int(spec_x), int(y_bottom))
             painter.drawLine(int(wave_left), int(y_mid), int(wave_right), int(y_mid))
 
-            signal_uv = (self.raw[channel] - np.median(self.raw[channel])) * 1e6
-            plot_limit = max(10.0, float(np.percentile(np.abs(signal_uv), 99.5)))
+            signal_uv = (self.filtered[channel] - np.median(self.filtered[channel])) * 1e6
+            plot_limit = float(FIXED_Y_LIMIT_UV)
             painter.setPen(QColor("#8793A1"))
             painter.drawText(QRectF(wave_left + 3, y_top + 1, 95, 13),
                              Qt.AlignLeft | Qt.AlignVCenter,
-                             "量程 ±{:.0f} µV".format(plot_limit))
+                             "{:.0f}–{:.0f} Hz 固定 ±{:.0f} µV".format(
+                                 FILTER_LOW_HZ, FILTER_HIGH_HZ, plot_limit))
             stride = max(1, int(math.ceil(signal_uv.size / max(300.0, wave_right - wave_left))))
             wave = signal_uv[::stride]
             wave_path = QPainterPath()
@@ -3628,9 +3632,13 @@ class WearCheckWindow(QDialog):
         self.plot = WearCheckPlot(self)
         layout.addWidget(self.plot, 1)
         self.hint_label = QLabel(
-            "逐通道波形/频谱显示未滤波数据；枕区平均功率谱和 SNR 使用主程序 50 Hz 陷波后的数据。"
-            " SNR 是目标频率及谐波相对邻频背景的谱峰值（背景排除了本组候选频率及其谐波），"
-            "不是分类概率；无闪烁时仅作静息基线参考。"
+            "逐通道波形显示 {:.0f}–{:.0f} Hz 带通后数据、纵轴固定 ±{:.0f} µV"
+            "（便于跨通道比较幅值）；逐通道频谱未滤波；"
+            "枕区平均功率谱和 SNR 使用主程序 50 Hz 陷波后的数据。"
+            " SNR 是目标频率及谐波相对邻频背景的谱峰值"
+            "（背景排除了本组候选频率及其谐波），不是分类概率；"
+            "无闪烁时仅作静息基线参考。".format(
+                FILTER_LOW_HZ, FILTER_HIGH_HZ, FIXED_Y_LIMIT_UV)
         )
         self.hint_label.setWordWrap(True)
         self.hint_label.setStyleSheet("color: #93A1B3; font-size: 12px;")

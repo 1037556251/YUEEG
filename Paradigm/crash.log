@@ -552,3 +552,30 @@ Traceback (most recent call last):
   File "tmp_wear_rms_test.py", line 38, in <module>
     print("headers:", hdr)
 UnicodeEncodeError: 'gbk' codec can't encode character '\xb5' in position 15: illegal multibyte sequence
+
+=== 2026-12-17 17:03:15 未捕获异常 ===
+Traceback (most recent call last):
+  File "E:\bci\YuEEG\Paradigm\run.py", line 22, in <module>
+    from ssvep import main
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 88, in <module>
+    from core import FrameDecoder, measure_electrode_impedance
+ImportError: cannot import name 'measure_electrode_impedance' from 'core' (E:\bci\YuEEG\Paradigm\core.py)
+
+=== 2026-12-21 19:34:50 未捕获异常 ===
+Traceback (most recent call last):
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 70, in wrapper
+    return fn(*args, **kwargs)
+  File "E:\bci\YuEEG\Paradigm\ssvep.py", line 2468, in _update_piano
+    self.piano.update_frame()
+  File "E:\bci\YuEEG\Paradigm\piano_ssvep.py", line 945, in update_frame
+    self._draw()
+  File "E:\bci\YuEEG\Paradigm\piano_ssvep.py", line 1470, in _draw
+    self._draw_score()
+  File "E:\bci\YuEEG\Paradigm\piano_ssvep.py", line 1422, in _draw_score
+    status = self.score_hint_font.render(status_text, True, status_color)
+KeyboardInterrupt
+
+=== 2026-12-22 10:57:05 未捕获异常 ===
+Traceback (most recent call last):
+  File "<stdin>", line 12, in <module>
+UnicodeEncodeError: 'gbk' codec can't encode character '\xb5' in position 15: illegal multibyte sequence

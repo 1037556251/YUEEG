@@ -1,0 +1,144 @@
+{
+  "session_id": "calib_20261221_204506",
+  "fixed_hz": [
+    9.412,
+    7.111,
+    8.421,
+    10.667,
+    null,
+    null,
+    null
+  ],
+  "frequencies_hz": [
+    9.412,
+    7.111,
+    8.421,
+    10.667,
+    null,
+    null,
+    null
+  ],
+  "phases_rad": [
+    0.0,
+    2.6927937030769655,
+    5.385587406153931,
+    1.7951958020513104,
+    4.487989505128276,
+    0.8975979010256552,
+    3.5903916041026207
+  ],
+  "phase_rule": "2*pi*((3*i)%7)/7，与 config.PIANO_SSVEP_TARGET_PHASES_RAD 同式",
+  "locked_count": 4,
+  "min_gap_hz": 0.9910000000000014,
+  "stim_latency_seconds": 0.5,
+  "rejected": [
+    {
+      "slot": 1,
+      "frequency_hz": 8.649
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 8.421
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 10.667
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 8.205
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 8.0
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 11.034
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 7.805
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 7.619
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 11.429
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 7.442
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 7.273
+    },
+    {
+      "slot": 1,
+      "frequency_hz": 11.852
+    },
+    {
+      "slot": 2,
+      "frequency_hz": 8.649
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 7.805
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 11.429
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 11.852
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 6.4
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 6.275
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 12.8
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 6.154
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 6.038
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 13.333
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 13.913
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 8.889
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 8.0
+    },
+    {
+      "slot": 4,
+      "frequency_hz": 7.619
+    }
+  ],
+  "trials": 90,
+  "accept_results": [],
+  "reason": "window_closed",
+  "npz": "E:\\bci\\YuEEG\\Paradigm\\data_save\\piano_calibration\\calib_20261221_204506\\piano_block_1.npz"
+}
